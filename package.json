@@ -18,7 +18,8 @@
     "db:generate": "drizzle-kit generate",
     "test": "bun test tests/unit tests/integration",
     "test:e2e": "playwright test",
-    "sandbox:snapshot": "tsx scripts/create-sandbox-snapshot.ts"
+    "sandbox:snapshot": "tsx scripts/create-sandbox-snapshot.ts",
+    "sandbox:validate": "tsx scripts/validate-sandbox-snapshot.ts"
   },
   "dependencies": {
     "@agent-browser/sandbox": "^0.45.0",
