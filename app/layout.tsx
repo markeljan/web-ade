@@ -1,3 +1,4 @@
+import { Analytics } from '@vercel/analytics/next';
 import type { Metadata, Viewport } from 'next';
 import { Figtree, JetBrains_Mono } from 'next/font/google';
 import type * as React from 'react';
@@ -94,6 +95,7 @@ export default function RootLayout({
             />
           </UiAgentProvider>
         </TooltipProvider>
+        <Analytics />
       </body>
     </html>
   );
