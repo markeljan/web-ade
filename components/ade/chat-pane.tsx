@@ -1458,6 +1458,22 @@ export function ChatPane({
                             {/* Cited Sources Bar */}
                             {sourceItems.length > 0 && <SourcesBar sources={sourceItems} />}
 
+                            {/* Why the tool loop stopped (AI SDK 7 `stoppedBy`) */}
+                            {!isMsgStreaming &&
+                              isLastMessage &&
+                              msg.metadata?.stoppedBy === 'stop-condition' && (
+                                <div className="mt-2 flex flex-wrap items-center gap-2 rounded-[var(--radius-inner)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--fg-secondary)]">
+                                  <span>Paused at the agent step limit for this turn.</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void sendMessage({ text: 'Continue.' })}
+                                    className="cursor-pointer rounded-[var(--radius-inner)] px-1.5 py-0.5 font-medium text-[var(--accent)] hover:bg-[var(--overlay-hover)]"
+                                  >
+                                    Continue
+                                  </button>
+                                </div>
+                              )}
+
                             {/* Assistant Turn Action Footer */}
                             {!isMsgStreaming && (
                               <div className="mt-2.5 flex flex-wrap items-center gap-1 text-[var(--fg-muted)]">

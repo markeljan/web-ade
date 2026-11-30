@@ -13,8 +13,10 @@
  *   bun run sandbox:snapshot -- --dry-run        # Validate credentials & steps only
  */
 
+import { readFileSync } from 'node:fs';
 import {
   installAgentBrowserInVercelSandbox,
+  resolveAgentBrowserInstallSpec,
   type VercelSandboxSession,
 } from '@agent-browser/sandbox/vercel';
 import { Sandbox } from '@vercel/sandbox';
@@ -23,6 +25,18 @@ import ms from 'ms';
 
 loadEnv({ path: '.env.local' });
 loadEnv();
+
+// Pin sandbox CLIs to the exact versions our app code is written against (the wire protocols
+// change between 0.x releases: screen-relay 0.1.3 replaced /tickets with scoped /grants, and
+// agent-browser 0.44 added a stream Origin check).
+const AGENT_BROWSER_INSTALL_SPEC = resolveAgentBrowserInstallSpec();
+const SCREEN_RELAY_INSTALL_SPEC = `screen-relay@${
+  (
+    JSON.parse(
+      readFileSync(new URL('../node_modules/screen-relay/package.json', import.meta.url), 'utf8'),
+    ) as { version: string }
+  ).version
+}`;
 
 interface CliFlags {
   dryRun: boolean;
@@ -152,9 +166,14 @@ async function main(): Promise<void> {
 
     console.log(`\n→ Installing agent-browser & Chromium runtime (package manager: ${pkgMgr})...`);
     if (pkgMgr === 'apt') {
-      await runStep(sandbox, 'Installing agent-browser CLI', 'npm install -g agent-browser', {
-        timeoutMs: ms('5m'),
-      });
+      await runStep(
+        sandbox,
+        `Installing ${AGENT_BROWSER_INSTALL_SPEC} CLI`,
+        `npm install -g ${AGENT_BROWSER_INSTALL_SPEC}`,
+        {
+          timeoutMs: ms('5m'),
+        },
+      );
       await runStep(
         sandbox,
         'Installing Chromium & Ubuntu system dependencies',
@@ -173,8 +192,8 @@ async function main(): Promise<void> {
     if (!flags.skipDesktop) {
       await runStep(
         sandbox,
-        'Installing screen-relay CLI & desktop engine',
-        'npm install -g screen-relay && sudo env PATH="$PATH" screen-relay install --yes || screen-relay install --yes',
+        `Installing ${SCREEN_RELAY_INSTALL_SPEC} CLI & desktop engine`,
+        `npm install -g ${SCREEN_RELAY_INSTALL_SPEC} && sudo env PATH="$PATH" screen-relay install --yes || screen-relay install --yes`,
         { timeoutMs: ms('15m') },
       );
 

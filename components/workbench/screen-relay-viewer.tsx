@@ -34,7 +34,7 @@ interface RelayGrantResponse {
   ok: boolean;
   wsUrl?: string;
   grantToken?: string;
-  authProtocol?: 'ticket';
+  authProtocol?: 'bearer';
   role: 'watch' | 'control';
   expiresAt?: string;
   loopbackNoAuth?: boolean;
@@ -255,7 +255,7 @@ export function ScreenRelayViewer({
 
     async function connectRelay() {
       releaseAllInputs();
-      // Close any previous viewer socket BEFORE opening a new one (screen-relay@0.1.2 allows 1 viewer).
+      // Close any previous viewer socket BEFORE opening a new one (grants are single-connection).
       const previousWs = wsRef.current;
       wsRef.current = null;
       await closeSocketCleanly(previousWs);
@@ -267,8 +267,8 @@ export function ScreenRelayViewer({
       const role: 'watch' | 'control' = hasControl ? 'control' : 'watch';
       setStatusMessage(
         role === 'control'
-          ? 'Minting one-time control ticket (/stream)…'
-          : 'Minting one-time view ticket (/stream?view=1)…',
+          ? 'Minting single-use control grant (/stream?take=1)…'
+          : 'Minting single-use watch grant (/stream?view=1)…',
       );
       onConnectionChangeRef.current?.(false, 'Connecting…');
 
@@ -283,7 +283,7 @@ export function ScreenRelayViewer({
         grant = (await res.json()) as RelayGrantResponse;
       } catch (error) {
         if (cancelled) return;
-        const msg = error instanceof Error ? error.message : 'Ticket request failed';
+        const msg = error instanceof Error ? error.message : 'Grant request failed';
         setConnectionState('error');
         setStatusMessage(msg);
         onConnectionChangeRef.current?.(false, msg);
@@ -303,14 +303,14 @@ export function ScreenRelayViewer({
         return;
       }
 
-      // Real screen-relay@0.1.2 C++ engine targets `/stream` (control) and `/stream?view=1` (watch).
+      // screen-relay engine targets `/stream?take=1` (take control) and `/stream?view=1` (watch).
       const streamUrl = new URL(grant.wsUrl);
       streamUrl.pathname = '/stream';
-      streamUrl.search = hasControl ? '' : '?view=1';
+      streamUrl.search = hasControl ? '?take=1' : '?view=1';
 
-      // Authenticate using one-time `ticket.<TICKET>` subprotocol (never raw `bearer.<TOKEN>`).
+      // Authenticate with the short-lived scoped grant via `bearer.<GRANT>` (never the raw session token).
       const protocols = grant.grantToken
-        ? [SUBPROTOCOL, `ticket.${grant.grantToken}`]
+        ? [SUBPROTOCOL, `bearer.${grant.grantToken}`]
         : [SUBPROTOCOL];
 
       const ws = new WebSocket(streamUrl.toString(), protocols);
@@ -461,7 +461,12 @@ export function ScreenRelayViewer({
       ws.onclose = (closeEvent) => {
         if (cancelled || wsRef.current !== ws) return;
         resetDecoder();
-        if (closeEvent.code === 4001) {
+        if (closeEvent.code === 1008 && /grant ended/i.test(closeEvent.reason)) {
+          // Grant TTL elapsed: transparently mint a fresh single-use grant and reconnect.
+          setStatusMessage('Grant expired — renewing…');
+          onConnectionChangeRef.current?.(false, 'Renewing grant');
+          setReconnectNonce((n) => n + 1);
+        } else if (closeEvent.code === 4001) {
           setStatusMessage('Control taken by another session');
           onControlChangeRef.current?.(false);
           onConnectionChangeRef.current?.(false, 'Control taken');
@@ -768,10 +773,10 @@ export function ScreenRelayViewer({
         <div className="flex items-center gap-2">
           <span
             className="hidden items-center gap-1 rounded bg-white/5 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 sm:inline-flex"
-            title="One-time short-lived viewer ticket — raw session token never leaves the server"
+            title="Single-use short-lived scoped grant — raw session token never leaves the server"
           >
             <ShieldCheck className="h-3 w-3 text-emerald-400" />
-            {hasControl ? 'ticket:control' : 'ticket:watch'}
+            {hasControl ? 'grant:control' : 'grant:watch'}
           </span>
           {hasControl && (
             <button

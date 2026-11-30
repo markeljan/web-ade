@@ -6,6 +6,7 @@ import {
   serializeProps,
   traverseSpec,
 } from '@json-render/codegen';
+import { JsonRenderDevtools } from '@json-render/devtools-react';
 import {
   buildSpecFromParts,
   JSONUIProvider,
@@ -206,6 +207,10 @@ export function GenUIRenderer({
           <div className="flex flex-col gap-2.5">
             <Renderer spec={spec} registry={adeRegistry} loading={loading} />
           </div>
+          {/* Opt-in floating json-render devtools (renders null in production builds). */}
+          {process.env.NEXT_PUBLIC_JSON_RENDER_DEVTOOLS === '1' && (
+            <JsonRenderDevtools spec={spec} />
+          )}
         </JSONUIProvider>
       </GenUiActionBridgeProvider>
 

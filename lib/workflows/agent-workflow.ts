@@ -409,6 +409,10 @@ export async function adeAgentWorkflow(input: AdeWorkflowInput): Promise<AdeWork
     model,
     instructions,
     stopWhen: isStepCount(12),
+    // Signed durable approvals: the secret is read only inside signing/verification steps.
+    ...(process.env.TOOL_APPROVAL_SECRET
+      ? { experimental_toolApprovalSecret: { environmentVariable: 'TOOL_APPROVAL_SECRET' } }
+      : {}),
     tools: {
       list_files: {
         description: 'List all files in the current session workspace.',

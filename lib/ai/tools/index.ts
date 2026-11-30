@@ -131,6 +131,60 @@ const uiAgentActionEnum = z.enum([
   'ui-sdk-act',
 ]);
 
+const uiActArgsSchema = z
+  .object({
+    value: z.union([z.string(), z.boolean(), z.number()]).optional(),
+    theme: z.string().optional(),
+    palette: z.string().optional(),
+    tab: z.string().optional(),
+    open: z.boolean().optional(),
+    model: z.string().optional(),
+    modelId: z.string().optional(),
+    harness: z.string().optional(),
+    harnessMode: z.string().optional(),
+    mode: z.string().optional(),
+    url: z.string().optional(),
+    command: z.string().optional(),
+    sdkAction: z.string().optional().describe('ui-sdk-act: action name for a single step on `ref`'),
+    sdkArgs: z.array(z.unknown()).optional().describe('ui-sdk-act: positional args for sdkAction'),
+    steps: z
+      .array(
+        z.object({
+          ref: z.string().describe('Semantic component ref from ui_snapshot'),
+          action: z.string().describe('Action exposed by that component'),
+          args: z.array(z.unknown()).optional().describe('Positional action arguments'),
+        }),
+      )
+      .max(16)
+      .optional()
+      .describe('ui-sdk-act: ordered @ui-sdk/react/agent steps (validated as a batch)'),
+  })
+  .describe('Action-specific arguments');
+
+type CodeRunner = Awaited<ReturnType<typeof import('run')['createRunner']>>;
+let codeRunnerPromise: Promise<CodeRunner> | null = null;
+
+/** Lazily creates one shared vercel-labs/run runner (worker-thread QuickJS) per server instance. */
+function getCodeRunner(): Promise<CodeRunner> {
+  codeRunnerPromise ??= import('run')
+    .then(({ createRunner }) =>
+      createRunner({
+        limits: {
+          timeoutMs: 20_000,
+          cpuTimeoutMs: 5_000,
+          memoryLimitBytes: 64 * 1024 * 1024,
+          maxResultBytes: 512 * 1024,
+          maxBridgeRequests: 256,
+        },
+      }),
+    )
+    .catch((error) => {
+      codeRunnerPromise = null;
+      throw error;
+    });
+  return codeRunnerPromise;
+}
+
 /**
  * Builds the complete AI SDK 7 ADE tool suite scoped to the current chat session,
  * sandbox workspace, browser session, artifact store, UI agent bridge, and optional GitHub SDK.
@@ -255,6 +309,86 @@ export async function createAdeTools(options: CreateAdeToolsOptions): Promise<To
             language: f.language,
           })),
         };
+      },
+    }),
+
+    /* ---------------------------------------------------------------------- */
+    /* Code mode (vercel-labs/run: hardened QuickJS, host functions only)     */
+    /* ---------------------------------------------------------------------- */
+    run_code: tool({
+      description:
+        'Run JavaScript/TypeScript (function body; top-level await + return supported) in a hardened QuickJS sandbox with NO filesystem, network, env, or Node APIs. The only globals are host functions: `await workspace.list(prefix?)`, `await workspace.read(path)`, and — only when allowWrites=true (requires user approval) — `await workspace.write(path, content)`. Console output is discarded: `return` the result you need. Prefer this over many sequential read_file/list_files calls for multi-file analysis, refactors, or data transforms.',
+      inputSchema: z.object({
+        source: z
+          .string()
+          .min(1)
+          .max(64_000)
+          .describe(
+            'Function-body source, e.g. "const files = await workspace.list(); return files.length;"',
+          ),
+        allowWrites: z
+          .boolean()
+          .default(false)
+          .describe('Expose workspace.write(path, content). Triggers Sentinel approval.'),
+      }),
+      needsApproval: ({ allowWrites }) => allowWrites === true,
+      execute: async ({ source, allowWrites }, { abortSignal }) => {
+        const written: string[] = [];
+        const workspace: Record<string, (...args: never[]) => unknown> = {
+          list: async (prefix?: string) => {
+            const files = await listFiles(chatId, bashToolkit.tier);
+            const normalized = typeof prefix === 'string' ? prefix.replace(/^\/+/, '') : '';
+            return files
+              .filter((f) => !normalized || f.path.startsWith(normalized))
+              .map((f) => ({ path: f.path, size: f.size, language: f.language }));
+          },
+          read: async (path: string) => {
+            const result = await readFile(chatId, String(path), bashToolkit.tier);
+            return result.content;
+          },
+        };
+        if (allowWrites) {
+          workspace.write = async (path: string, content: string) => {
+            const result = await writeFile(chatId, String(path), String(content), bashToolkit.tier);
+            written.push(result.path);
+            return { path: result.path, size: result.size };
+          };
+        }
+
+        try {
+          const runner = await getCodeRunner();
+          const result = await runner.run({ source, hostFunctions: { workspace }, abortSignal });
+          if (result.status !== 'completed') {
+            return {
+              ok: false,
+              error: 'Run was interrupted (no interrupting host functions are exposed).',
+            };
+          }
+          let value: unknown = result.value;
+          let serialized = '';
+          try {
+            serialized = JSON.stringify(value) ?? 'undefined';
+          } catch {
+            value = String(value);
+            serialized = String(value);
+          }
+          return {
+            ok: true,
+            value:
+              serialized.length > 48_000 ? `${serialized.slice(0, 48_000)}…[truncated]` : value,
+            written,
+            ...(written.length ? { workbenchTab: 'files' as const } : {}),
+          };
+        } catch (error) {
+          const code =
+            error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined;
+          return {
+            ok: false,
+            code,
+            error: error instanceof Error ? error.message : 'Code execution failed.',
+            written,
+          };
+        }
       },
     }),
 
@@ -826,7 +960,9 @@ export async function createAdeTools(options: CreateAdeToolsOptions): Promise<To
                 .string()
                 .optional()
                 .describe('Optional semantic @ui-sdk/react/agent component ref'),
-              args: z.record(z.string(), z.unknown()).optional(),
+              // Explicit keys (no z.record): @ui-sdk/core beta.17+ validates every step before running
+              // any, and a record schema emits JSON Schema `propertyNames`, which OpenAI strips.
+              args: uiActArgsSchema.optional(),
               reason: z.string().optional(),
             }),
           )

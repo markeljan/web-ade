@@ -81,8 +81,9 @@ Resolve the active language model in strict priority order:
   - Sandbox mode: bridge `@wterm/react` to `@vercel/sandbox` shell execution.
 - **Unified `<BrowserPane />` Modes (Progressive Fallback)**:
   - **Mode A (`preview`)**: `<iframe>` targeting Sandbox preview URL (`sandbox.domain(3000)`) or local dev URL.
-  - **Mode B (`screen-relay`)**: `screen-relay/protocol` (`NSL1` over WS + WebCodecs `VideoDecoder` `<canvas>` + cursor canvas). Always mint scoped `watch`/`control` grants server-side; toggle `/stream?view=1` <-> `/stream?take=1` for instant human takeover.
-  - **Mode C (`agent-browser`)**: Live WS JPEG stream (`createImageBitmap` -> `<canvas>`) + mouse/keyboard forwarding via `@agent-browser/sandbox/vercel` (`startAgentBrowserMcp`).
+  - **Mode B (`screen-relay`)**: `screen-relay/protocol` (`NSL1` over WS + WebCodecs `VideoDecoder` `<canvas>` + cursor canvas). Always mint single-use scoped grants server-side (`POST /grants/{watch|control}?ttl=&connections=1`, authenticated with the session token) and authenticate the browser WebSocket with the `bearer.<grant>` subprotocol; toggle `/stream?view=1` <-> `/stream?take=1` for instant human takeover. Boot the engine with `--bind 0.0.0.0 --public <sandbox origin> --allow-origin <app origin>`.
+  - **Mode C (`agent-browser`)**: Live WS JPEG stream (`createImageBitmap` -> `<canvas>`) + mouse/keyboard forwarding via `@agent-browser/sandbox/vercel` (`startAgentBrowserMcp`). agent-browser@>=0.44 refuses cross-origin stream upgrades, so the browser connects to the same-origin `/api/sandbox/browser/stream` proxy (`upgradeWebSocket()` from `@vercel/functions`); the sandbox stream URL never reaches the client.
+  - Sandbox CLIs (`agent-browser`, `screen-relay`) are pinned in `scripts/create-sandbox-snapshot.ts` to the npm package versions; rebuild the snapshot after bumping either package (0.x wire protocols change).
   - **Mode D (`snapshot`)**: Screenshot + accessibility tree snapshot fallback (`remote-agent-browser` or non-WebCodecs browsers).
 
 ## 6. Verification Checklist

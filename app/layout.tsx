@@ -95,7 +95,8 @@ export default function RootLayout({
             />
           </UiAgentProvider>
         </TooltipProvider>
-        <Analytics />
+        {/* Vercel Web Analytics only exists on Vercel deployments (/_vercel/insights 404s elsewhere). */}
+        {process.env.VERCEL ? <Analytics /> : null}
       </body>
     </html>
   );

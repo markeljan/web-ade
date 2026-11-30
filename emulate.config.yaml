@@ -1,0 +1,14 @@
+# Deterministic AI responses for Playwright e2e (vercel-labs/emulate).
+# The app reaches this via the Tier 1b custom OpenAI-compatible endpoint (OPENAI_COMPATIBLE_BASE_URL).
+ai:
+  strict: false
+  timing:
+    ttftMs: 0
+    chunkDelayMs: 5
+  models: [gpt-x]
+  rules:
+    - id: e2e-hello
+      match: { textContains: "e2e ping" }
+      reply:
+        - type: text
+          text: "Hello from emulate — e2e pong."

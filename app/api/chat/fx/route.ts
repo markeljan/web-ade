@@ -22,6 +22,7 @@ import {
   type UserVercelAuth,
 } from '@/lib/ai/provider';
 import { buildFxSystemPrompt } from '@/lib/ai/system-prompt';
+import { toolApprovalSecretOption } from '@/lib/ai/tool-approval';
 import { getServerSession, updateVercelTokens } from '@/lib/auth/session';
 import { ensureChat, getChatById, saveMessages, updateChat } from '@/lib/db/queries';
 import { createFxFallbackAiTools, runFxTurn } from '@/lib/harnesses/fx';
@@ -551,6 +552,7 @@ export async function POST(request: Request): Promise<Response> {
             messages: modelMessages,
             tools: fallbackTools,
             stopWhen: isStepCount(16),
+            ...toolApprovalSecretOption(),
           });
 
           const fallbackUiStream = pipeJsonRender(
@@ -566,7 +568,10 @@ export async function POST(request: Request): Promise<Response> {
                     billingSource: fallbackResolved.billingSource,
                     billingLabel: fallbackResolved.billingInfo.label,
                     ...(part.type === 'finish'
-                      ? { latencyMs: Math.round(performance.now() - startedAt) }
+                      ? {
+                          latencyMs: Math.round(performance.now() - startedAt),
+                          ...(part.stoppedBy ? { stoppedBy: part.stoppedBy } : {}),
+                        }
                       : {}),
                   };
                 }
