@@ -48,7 +48,10 @@ interface AgentBrowserWsMessage {
 
 function buildPacedStreamUrl(rawUrl: string): string {
   try {
-    const parsed = new URL(rawUrl);
+    // Same-origin proxy paths (`/api/sandbox/browser/stream?...`) resolve against the page origin.
+    const parsed = new URL(rawUrl, window.location.href);
+    if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+    if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
     if (!parsed.searchParams.has('pacing')) {
       parsed.searchParams.set('pacing', 'ack');
     }
@@ -291,9 +294,20 @@ export function AgentBrowserCanvas({
       onConnectionChangeRef.current?.(false, 'Stream error');
     };
 
+    let resumeTimer: ReturnType<typeof setTimeout> | undefined;
     ws.onclose = () => {
       if (cancelled || wsRef.current !== ws) return;
+      const wasLive = wasLiveRef.current;
       wasLiveRef.current = false;
+      if (wasLive) {
+        // The same-origin proxy runs inside a Vercel Function, so long sessions end at the
+        // function's max duration; transparently resume once a previously-live stream drops.
+        setStatus('connecting');
+        setStatusText('Stream interrupted — resuming…');
+        onConnectionChangeRef.current?.(false, 'Resuming…');
+        resumeTimer = setTimeout(() => setReconnectNonce((n) => n + 1), 1_500);
+        return;
+      }
       setStatus('idle');
       setStatusText('agent-browser stream disconnected');
       onConnectionChangeRef.current?.(false, 'Disconnected');
@@ -301,6 +315,7 @@ export function AgentBrowserCanvas({
 
     return () => {
       cancelled = true;
+      if (resumeTimer) clearTimeout(resumeTimer);
       wasLiveRef.current = false;
       if (wsRef.current === ws) {
         wsRef.current = null;

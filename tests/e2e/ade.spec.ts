@@ -226,6 +226,27 @@ test.describe('Web ADE End-to-End Verification', () => {
     expect(serverErrors).toEqual([]);
   });
 
+  test('completes a streamed chat turn end-to-end against the emulate AI service', async ({
+    page,
+  }) => {
+    const serverErrors: string[] = [];
+    page.on('response', (res) => {
+      if (res.status() >= 500) serverErrors.push(`${res.status()} ${res.url()}`);
+    });
+
+    await page.goto('/', { waitUntil: 'networkidle' });
+    const composer = page.getByRole('textbox', { name: 'Message Web ADE' });
+    await composer.click();
+    await composer.fill('e2e ping');
+    await composer.press('Enter');
+
+    // Scripted reply streamed through Tier 1b (OPENAI_COMPATIBLE_BASE_URL -> emulate).
+    await expect(page.getByText('Hello from emulate — e2e pong.')).toBeVisible({
+      timeout: 20_000,
+    });
+    expect(serverErrors).toEqual([]);
+  });
+
   test('returns genuine HTTP 404 for nonexistent or unauthorized /chat/[id] routes', async ({
     page,
   }) => {

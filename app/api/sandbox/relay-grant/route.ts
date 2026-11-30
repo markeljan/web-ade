@@ -65,7 +65,7 @@ export async function POST(request: Request): Promise<Response> {
       ok: true,
       wsUrl: result.wsUrl,
       grantToken: result.grantToken,
-      authProtocol: result.authProtocol ?? 'ticket',
+      authProtocol: result.authProtocol ?? 'bearer',
       role: result.role,
       expiresAt: result.expiresAt,
       loopbackNoAuth: result.loopbackNoAuth ?? false,

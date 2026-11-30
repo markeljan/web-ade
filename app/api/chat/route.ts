@@ -29,6 +29,7 @@ import {
   type UserVercelAuth,
 } from '@/lib/ai/provider';
 import { buildAdeSystemPrompt } from '@/lib/ai/system-prompt';
+import { toolApprovalSecretOption } from '@/lib/ai/tool-approval';
 import { createAdeTools } from '@/lib/ai/tools/index';
 import { getServerSession, updateVercelTokens } from '@/lib/auth/session';
 import { ensureChat, getChatById, saveMessages, updateChat } from '@/lib/db/queries';
@@ -367,6 +368,8 @@ export async function POST(request: Request): Promise<Response> {
         messages: modelMessages,
         tools,
         stopWhen: isStepCount(12),
+        // HMAC-sign tool-approval requests so a client can't forge Sentinel approvals (fail-closed).
+        ...toolApprovalSecretOption(),
         onEnd: () => {
           const durationMs = Math.round(performance.now() - startedAt);
           try {
@@ -414,6 +417,7 @@ export async function POST(request: Request): Promise<Response> {
               billingLabel: currentResolved.billingInfo.label,
               latencyMs: Math.round(performance.now() - startedAt),
               ...(reasoningDurationMs > 0 ? { reasoningDurationMs } : {}),
+              ...(part.stoppedBy ? { stoppedBy: part.stoppedBy } : {}),
               usage: buildUsageSummary(currentResolved.modelId, part.totalUsage),
             };
           }

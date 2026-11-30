@@ -200,41 +200,44 @@ describe('dual-tier sandbox, SSRF protection, and screen-relay grant security', 
 
   it('STRICT SECURITY: mintRelayGrant and /api/sandbox/relay-grant NEVER expose raw SCREEN_RELAY_TOKEN', async () => {
     const rawSessionToken = 'deadbeef'.repeat(8); // 64-hex raw session secret
-    const scopedWatchTicket = 'scoped_watch_ticket_safe_12345';
-    const scopedControlTicket = 'scoped_control_ticket_safe_67890';
+    const scopedWatchGrant = 'a1'.repeat(32); // 64-hex scoped watch grant
+    const scopedControlGrant = 'c2'.repeat(32); // 64-hex scoped control grant
 
     process.env.SCREEN_RELAY_URL = 'https://relay.sandbox.test';
     process.env.SCREEN_RELAY_TOKEN = rawSessionToken;
 
     let capturedAuth = '';
     let capturedUrl = '';
-    let ticketCallCount = 0;
+    let grantCallCount = 0;
 
-    // 1. Happy path: watch role mints short-lived /tickets grant and sends Bearer auth server-side only
+    // 1. Happy path: watch role mints a short-lived single-use /grants/watch grant with Bearer auth server-side only
     setMockFetch(async (input, init) => {
       capturedUrl =
         typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       capturedAuth = new Headers(init?.headers).get('authorization') ?? '';
-      ticketCallCount += 1;
+      grantCallCount += 1;
       return new Response(
         JSON.stringify({
-          ticket: ticketCallCount === 1 ? scopedWatchTicket : scopedControlTicket,
+          id: String(grantCallCount),
+          token: grantCallCount === 1 ? scopedWatchGrant : scopedControlGrant,
           expires_in: 300,
+          scope: grantCallCount === 1 ? 'watch' : 'control',
+          connections: 1,
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     });
 
     const watchGrant = await mintRelayGrant('relay-sec-chat', 'watch', 300);
-    expect(capturedUrl).toBe('https://relay.sandbox.test/tickets');
+    expect(capturedUrl).toBe('https://relay.sandbox.test/grants/watch?ttl=300&connections=1');
     expect(capturedAuth).toBe(`Bearer ${rawSessionToken}`);
     expect(watchGrant.ok).toBe(true);
-    expect(watchGrant.grantToken).toBe(scopedWatchTicket);
-    expect(watchGrant.authProtocol).toBe('ticket');
+    expect(watchGrant.grantToken).toBe(scopedWatchGrant);
+    expect(watchGrant.authProtocol).toBe('bearer');
     expect(watchGrant.wsUrl).toBe('wss://relay.sandbox.test/stream?view=1');
     expect(JSON.stringify(watchGrant)).not.toContain(rawSessionToken);
 
-    // 2. Control role via HTTP route /api/sandbox/relay-grant (real screen-relay@0.1.2 uses /stream + ticket subprotocol)
+    // 2. Control role via HTTP route /api/sandbox/relay-grant (screen-relay@>=0.1.3 uses /stream?take=1 + bearer.<grant>)
     const routeRes = await postRelayGrant(
       new Request('http://localhost:3000/api/sandbox/relay-grant', {
         method: 'POST',
@@ -254,13 +257,14 @@ describe('dual-tier sandbox, SSRF protection, and screen-relay grant security', 
     };
     expect(routeJson.ok).toBe(true);
     expect(routeJson.role).toBe('control');
-    expect(routeJson.grantToken).toBe(scopedControlTicket);
-    expect(routeJson.authProtocol).toBe('ticket');
-    expect(routeJson.wsUrl).toBe('wss://relay.sandbox.test/stream');
+    expect(capturedUrl).toBe('https://relay.sandbox.test/grants/control?ttl=120&connections=1');
+    expect(routeJson.grantToken).toBe(scopedControlGrant);
+    expect(routeJson.authProtocol).toBe('bearer');
+    expect(routeJson.wsUrl).toBe('wss://relay.sandbox.test/stream?take=1');
 
     // 3. Adversarial case: if upstream relay mistakenly echoes raw session token, mintRelayGrant MUST reject it!
     setMockFetch(async () => {
-      return new Response(JSON.stringify({ ticket: rawSessionToken, expires_in: 300 }), {
+      return new Response(JSON.stringify({ id: '9', token: rawSessionToken, expires_in: 300 }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });

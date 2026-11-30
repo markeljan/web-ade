@@ -149,6 +149,8 @@ export interface MessageMetadata {
   reasoningDurationMs?: number;
   latencyMs?: number;
   usage?: TokenUsageSummary;
+  /** Why the tool loop ended (AI SDK `stoppedBy`): e.g. hit the step limit or paused for approval. */
+  stoppedBy?: 'model' | 'stop-condition' | 'tool-without-execute' | 'approval';
   checkpointId?: string;
   parentMessageId?: string | null;
   branchIndex?: number;

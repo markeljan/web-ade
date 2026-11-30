@@ -86,7 +86,7 @@ export interface RelayGrantResult {
   ok: boolean;
   wsUrl?: string;
   grantToken?: string;
-  authProtocol?: 'ticket';
+  authProtocol?: 'bearer';
   role: 'watch' | 'control';
   expiresAt?: string;
   origin?: string;
@@ -799,10 +799,12 @@ export async function probeScreenRelay(chatId: string): Promise<{
 
 /**
  * SECURITY INVARIANT:
- * Mints a one-time viewer ticket via `screen-relay@0.1.2`'s `POST /tickets` endpoint
- * (authenticated server-side via `Authorization: Bearer <sessionToken>`), returning ONLY
- * `{ wsUrl, grantToken, authProtocol: 'ticket', role, expiresAt }`.
- * - Interactive control targets `/stream`; view-only watch targets `/stream?view=1`.
+ * Mints a short-lived, single-connection scoped grant via `screen-relay@>=0.1.3`'s
+ * `POST /grants/{watch|control}?ttl=<s>&connections=1` endpoint (authenticated server-side via
+ * `Authorization: Bearer <sessionToken>`), returning ONLY
+ * `{ wsUrl, grantToken, authProtocol: 'bearer', role, expiresAt }`.
+ * - Interactive control targets `/stream?take=1`; view-only watch targets `/stream?view=1`.
+ * - The browser authenticates with the `bearer.<grantToken>` WebSocket subprotocol.
  * - The raw 64-hex `screen-relay` session token NEVER leaves the server!
  */
 export async function mintRelayGrant(
@@ -822,8 +824,8 @@ export async function mintRelayGrant(
     };
   }
 
-  // Real screen-relay@0.1.2 C++ engine accepts `/stream` (control) or `/stream?view=1` (watch).
-  const streamPath = role === 'control' ? '/stream' : '/stream?view=1';
+  // screen-relay engine targets: `/stream?take=1` (take input control) or `/stream?view=1` (watch-only).
+  const streamPath = role === 'control' ? '/stream?take=1' : '/stream?view=1';
   const wsOrigin = target.origin.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
   const wsUrl = `${wsOrigin}${streamPath}`;
 
@@ -831,54 +833,55 @@ export async function mintRelayGrant(
   const timer = setTimeout(() => controller.abort(), 5_000);
 
   try {
-    const headers: Record<string, string> = {
-      accept: 'application/json',
-    };
     if (target.sessionToken) {
-      headers.authorization = `Bearer ${target.sessionToken}`;
-    }
+      const grantRes = await fetch(
+        `${target.origin}/grants/${role}?ttl=${clampedTtl}&connections=1`,
+        {
+          method: 'POST',
+          cache: 'no-store',
+          signal: controller.signal,
+          headers: {
+            accept: 'application/json',
+            authorization: `Bearer ${target.sessionToken}`,
+          },
+        },
+      );
 
-    const ticketRes = await fetch(`${target.origin}/tickets`, {
-      method: 'POST',
-      cache: 'no-store',
-      signal: controller.signal,
-      headers,
-    });
-
-    if (ticketRes.ok) {
-      const body = (await ticketRes.json().catch(() => ({}))) as {
-        ticket?: string;
-        token?: string;
-        grant?: string;
-        grantToken?: string;
-        expires_in?: number;
-        expiresAt?: string | number;
-        expires_at?: string | number;
-        ttl?: number;
-      };
-      const grantToken = body.ticket ?? body.token ?? body.grantToken ?? body.grant;
-      if (grantToken && grantToken !== target.sessionToken) {
-        const ttlSeconds =
-          typeof body.expires_in === 'number' && Number.isFinite(body.expires_in)
-            ? body.expires_in
-            : typeof body.ttl === 'number' && Number.isFinite(body.ttl)
-              ? body.ttl
+      if (grantRes.ok) {
+        const body = (await grantRes.json().catch(() => ({}))) as {
+          id?: string;
+          token?: string;
+          expires_in?: number;
+          scope?: string;
+        };
+        const grantToken = typeof body.token === 'string' ? body.token : undefined;
+        if (grantToken && /^[0-9a-f]{64}$/.test(grantToken) && grantToken !== target.sessionToken) {
+          const ttlSeconds =
+            typeof body.expires_in === 'number' && Number.isFinite(body.expires_in)
+              ? body.expires_in
               : clampedTtl;
-        const expiresAt =
-          typeof body.expiresAt === 'string'
-            ? body.expiresAt
-            : typeof body.expires_at === 'string'
-              ? body.expires_at
-              : new Date(Date.now() + ttlSeconds * 1000).toISOString();
-
+          return {
+            ok: true,
+            wsUrl,
+            grantToken,
+            authProtocol: 'bearer',
+            role,
+            expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+            origin: target.origin,
+          };
+        }
+      } else {
+        const errBody = (await grantRes.json().catch(() => ({}))) as { error?: string };
         return {
-          ok: true,
-          wsUrl,
-          grantToken,
-          authProtocol: 'ticket',
+          ok: false,
           role,
-          expiresAt,
-          origin: target.origin,
+          error: `screen-relay refused the ${role} grant (HTTP ${grantRes.status}${errBody.error ? `: ${errBody.error}` : ''}).`,
+          hint:
+            grantRes.status === 404
+              ? 'The sandbox runs a screen-relay older than 0.1.3 (no /grants endpoint). Rebuild the desktop snapshot with `bun run sandbox:snapshot`.'
+              : grantRes.status === 403
+                ? 'screen-relay rejected the request Host. Restart it with `--public <sandbox origin>`.'
+                : undefined,
         };
       }
     }
@@ -903,8 +906,8 @@ export async function mintRelayGrant(
       ok: false,
       role,
       origin: target.origin,
-      error: `Failed to mint one-time ${role} ticket (HTTP ${ticketRes.status}).`,
-      hint: 'Ensure screen-relay@0.1.2 is running with a valid server-side session token.',
+      error: `Failed to mint a ${role} grant from screen-relay.`,
+      hint: 'Ensure screen-relay@>=0.1.3 is running with a valid server-side session token.',
     };
   } catch (error) {
     return {
@@ -928,6 +931,41 @@ function getLocalAgentBrowserStreamUrl(): string | undefined {
     return process.env.AGENT_BROWSER_STREAM_URL.trim();
   }
   return `ws://127.0.0.1:${port}/?pacing=ack&maxFps=15`;
+}
+
+/**
+ * Browser-facing Mode C stream URL for a Cloud Sandbox: a same-origin path served by
+ * `/api/sandbox/browser/stream`, which bridges to the sandbox's agent-browser stream server-side
+ * (agent-browser@>=0.44 refuses cross-origin browser upgrades, and the sandbox URL stays private).
+ */
+function getBrowserStreamProxyPath(chatId: string): string {
+  return `/api/sandbox/browser/stream?chatId=${encodeURIComponent(normalizeChatId(chatId))}&pacing=ack&maxFps=15`;
+}
+
+/** Server-only: resolves the upstream agent-browser stream WebSocket URL for a chat's Cloud Sandbox. */
+export function resolveBrowserStreamUpstream(
+  chatId: string,
+  params: { pacing?: string | null; maxFps?: string | null } = {},
+): string | undefined {
+  const cloud = getActiveCloudSandbox(normalizeChatId(chatId));
+  if (!cloud?.browserStreamUrl) return undefined;
+  let upstream: URL;
+  try {
+    upstream = new URL(cloud.browserStreamUrl);
+  } catch {
+    return undefined;
+  }
+  if (upstream.protocol !== 'https:' && upstream.protocol !== 'http:') return undefined;
+  upstream.protocol = upstream.protocol === 'https:' ? 'wss:' : 'ws:';
+  upstream.pathname = '/';
+  upstream.search = '';
+  upstream.searchParams.set('pacing', params.pacing === 'none' ? 'none' : 'ack');
+  const fps = Number(params.maxFps);
+  upstream.searchParams.set(
+    'maxFps',
+    String(Number.isFinite(fps) ? Math.min(30, Math.max(1, Math.round(fps))) : 15),
+  );
+  return upstream.toString();
 }
 
 const sandboxStreamInitialized = new Set<string>();
@@ -970,9 +1008,7 @@ async function tryRunSandboxAgentBrowser(
       }).catch(() => undefined);
     }
 
-    const streamUrl = cloud.browserStreamUrl
-      ? `${cloud.browserStreamUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')}/?pacing=ack&maxFps=15`
-      : undefined;
+    const streamUrl = cloud.browserStreamUrl ? getBrowserStreamProxyPath(chatId) : undefined;
     return {
       ok: result.exitCode === 0,
       stdout: result.stdout,
@@ -1076,7 +1112,7 @@ export async function getBrowserStatus(chatId: string): Promise<BrowserStatusPay
 
   const agentBrowserAvailable = Boolean(cloud?.browserStreamUrl || localAb);
   if (!session.streamUrl && cloud?.browserStreamUrl) {
-    session.streamUrl = `${cloud.browserStreamUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')}/?pacing=ack&maxFps=15`;
+    session.streamUrl = getBrowserStreamProxyPath(id);
   } else if (!session.streamUrl && localAb) {
     session.streamUrl = getLocalAgentBrowserStreamUrl();
   }
@@ -1408,6 +1444,49 @@ export async function browserClick(
   });
 }
 
+/** agent-browser@>=0.45 refuses fill/type/select with stable, retry-safe error codes. */
+const AGENT_BROWSER_FORM_REFUSAL_CODES = [
+  'not_editable',
+  'disabled',
+  'readonly',
+  'option_not_found',
+  'not_found',
+] as const;
+type AgentBrowserFormRefusal = (typeof AGENT_BROWSER_FORM_REFUSAL_CODES)[number];
+
+function parseAgentBrowserFormRefusal(result: {
+  stdout: string;
+  stderr: string;
+}): AgentBrowserFormRefusal | null {
+  const output = `${result.stderr}\n${result.stdout}`;
+  for (const code of AGENT_BROWSER_FORM_REFUSAL_CODES) {
+    if (new RegExp(`\\b${code}\\b`).test(output)) return code;
+  }
+  return null;
+}
+
+function formRefusalResult(
+  session: StoredBrowserSession,
+  action: string,
+  selector: string,
+  code: AgentBrowserFormRefusal,
+): BrowserActionResult {
+  const hints: Record<AgentBrowserFormRefusal, string> = {
+    not_editable:
+      'The target is not an editable field. Snapshot again and pick an input/textarea ref.',
+    disabled: 'The field is disabled. Satisfy the prerequisite (e.g. check a box) before filling.',
+    readonly: 'The field is read-only and cannot be typed into.',
+    option_not_found: 'No matching option exists. Read the select options from a fresh snapshot.',
+    not_found: 'The ref no longer exists. Take a fresh snapshot; refs change after navigation.',
+  };
+  appendConsoleLog(session, 'warn', `${action} ${selector} refused: ${code}`);
+  return toActionResult(session, action, {
+    ok: false,
+    error: `agent-browser refused ${action} on ${selector} (${code}). ${hints[code]}`,
+    statusMessage: `${action} refused: ${code}`,
+  });
+}
+
 export async function browserFill(
   chatId: string,
   selector: string,
@@ -1420,6 +1499,10 @@ export async function browserFill(
   if (sandboxAb?.ok) {
     appendConsoleLog(session, 'info', `Filled ${selector}`);
     return browserSnapshot(id);
+  }
+  const sandboxRefusal = sandboxAb ? parseAgentBrowserFormRefusal(sandboxAb) : null;
+  if (sandboxRefusal) {
+    return formRefusalResult(session, 'fill', selector, sandboxRefusal);
   }
 
   const localAb = await tryRunLocalAgentBrowser(id, ['fill', selector, value]);

@@ -25,6 +25,7 @@ export const GATEWAY_REALTIME_MODEL_IDS = [
   'openai/gpt-realtime-1.5',
   'openai/gpt-realtime-mini',
   'openai/gpt-live-1',
+  'openai/gpt-live-1.1',
 ] as const;
 
 const GATEWAY_REALTIME_MODEL_SET = new Set<string>(GATEWAY_REALTIME_MODEL_IDS);

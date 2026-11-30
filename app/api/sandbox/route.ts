@@ -34,6 +34,30 @@ function shellEscapeSingle(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+const RELAY_ALLOWED_ORIGIN_RE =
+  /^(https:\/\/[a-z0-9.-]+(:\d{1,5})?|http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?)$/;
+
+/** Exact browser origins allowed to open screen-relay WebSockets (screen-relay `--allow-origin` format). */
+function resolveRelayAllowOrigins(request: Request): string[] {
+  const candidates = new Set<string>();
+  const add = (value: string | undefined | null) => {
+    if (!value) return;
+    try {
+      const origin = new URL(value).origin.toLowerCase();
+      if (RELAY_ALLOWED_ORIGIN_RE.test(origin)) candidates.add(origin);
+    } catch {
+      // ignore malformed origins
+    }
+  };
+  add(request.headers.get('origin'));
+  add(request.url);
+  add(process.env.NEXT_PUBLIC_APP_URL);
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    add(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`);
+  }
+  return [...candidates].slice(0, 8);
+}
+
 export async function GET(request: Request): Promise<Response> {
   try {
     const { searchParams } = new URL(request.url);
@@ -139,8 +163,14 @@ export async function POST(request: Request): Promise<Response> {
         }
 
         if (relayOrigin) {
-          // Real screen-relay@0.1.2 CLI syntax: `screen-relay up -d --public <origin>` (no --allow-origin flag).
-          const bootCmd = `if command -v screen-relay >/dev/null 2>&1; then screen-relay up -d --public ${shellEscapeSingle(relayOrigin)} >/dev/null 2>&1 && echo "relay_started" || echo "relay_failed"; else echo "relay_missing"; fi`;
+          // screen-relay@>=0.1.3: the engine binds loopback by default (even with --public), so
+          // `--bind 0.0.0.0` lets the Sandbox HTTPS proxy reach it. Browser WebSockets come from the
+          // Web ADE origin (not *.vercel.run), so that exact origin must be listed via --allow-origin.
+          const allowOrigins = resolveRelayAllowOrigins(request);
+          const allowFlag = allowOrigins.length
+            ? ` --allow-origin ${shellEscapeSingle(allowOrigins.join(','))}`
+            : '';
+          const bootCmd = `if command -v screen-relay >/dev/null 2>&1; then screen-relay up -d --bind 0.0.0.0 --public ${shellEscapeSingle(relayOrigin)}${allowFlag} >/dev/null 2>&1 && echo "relay_started" || echo "relay_failed"; else echo "relay_missing"; fi`;
           const res = await cloud.entry.sandbox
             .runCommand('bash', ['-lc', bootCmd], { timeoutMs: 25_000 })
             .catch(() => null);

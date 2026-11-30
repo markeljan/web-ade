@@ -7,6 +7,7 @@ import {
   createAgent,
   registerTools,
 } from '@ui-sdk/react/agent';
+import { createHistory } from '@ui-sdk/react/history';
 import {
   Activity,
   Bot,
@@ -18,6 +19,7 @@ import {
   Shield,
   ShieldAlert,
   Sparkles,
+  Undo2,
   XCircle,
 } from 'lucide-react';
 import * as React from 'react';
@@ -79,7 +81,7 @@ export interface UiAgentControllerBindings {
 export interface UiAgentAuditEntry {
   id: string;
   timestamp: number;
-  action: UiAgentAction | 'ui-sdk-observe';
+  action: UiAgentAction | 'ui-sdk-observe' | 'ui-sdk-undo';
   ref?: string;
   args?: Record<string, unknown>;
   status: 'executed' | 'denied' | 'error';
@@ -117,6 +119,10 @@ export interface UiAgentContextValue {
   /** Recent UI Bridge actions audit log */
   auditLog: UiAgentAuditEntry[];
   clearAuditLog: () => void;
+  /** Applied, not-yet-reverted changes the agent made to @ui-sdk/react/agent controls */
+  undoableAgentChanges: number;
+  /** Revert every applied agent-made control change (keeps human edits); resolves with how many could not be restored */
+  undoAgentChanges: () => Promise<number>;
   /** Require human approval before executing agent UI mutations */
   requireApproval: boolean;
   setRequireApproval: (require: boolean) => void;
@@ -264,6 +270,8 @@ export function UiAgentProvider({ children }: { children: React.ReactNode }) {
   const bindingsRef = React.useRef<UiAgentControllerBindings>({});
   const requireApprovalRef = React.useRef<boolean>(true);
   const sdkAgentRef = React.useRef<ReturnType<typeof createAgent> | null>(null);
+  const historyRef = React.useRef<ReturnType<typeof createHistory> | null>(null);
+  const [undoableAgentChanges, setUndoableAgentChanges] = React.useState(0);
 
   const [requireApproval, setRequireApprovalState] = React.useState(true);
   const [webMcpEnabled, setWebMcpEnabled] = React.useState(false);
@@ -352,6 +360,42 @@ export function UiAgentProvider({ children }: { children: React.ReactNode }) {
     return () => {
       unsubscribe();
     };
+  }, [appendAudit]);
+
+  // Record control changes with @ui-sdk/react/history so agent-made edits can be reverted
+  // after the fact (approve first, undo later) without touching what the human changed.
+  React.useEffect(() => {
+    const agent = sdkAgentRef.current;
+    if (!agent) return;
+    const history = createHistory(agent);
+    historyRef.current = history;
+    const recount = () =>
+      setUndoableAgentChanges(
+        history.entries().filter((entry) => entry.source === 'agent' && !entry.reverted).length,
+      );
+    const unsubscribe = history.subscribe(recount);
+    return () => {
+      unsubscribe();
+      history.destroy();
+      if (historyRef.current === history) historyRef.current = null;
+    };
+  }, []);
+
+  const undoAgentChanges = React.useCallback(async (): Promise<number> => {
+    const history = historyRef.current;
+    if (!history) return 0;
+    const notRestored = await history.undoSource('agent');
+    appendAudit({
+      action: 'ui-sdk-undo',
+      args: { notRestored: notRestored.length },
+      status: notRestored.length ? 'error' : 'executed',
+      message: notRestored.length
+        ? `Reverted agent UI changes; ${notRestored.length} could not be restored`
+        : 'Reverted all agent UI changes',
+      source: 'agent',
+    });
+    setVersion((v) => v + 1);
+    return notRestored.length;
   }, [appendAudit]);
 
   React.useEffect(() => {
@@ -597,8 +641,20 @@ export function UiAgentProvider({ children }: { children: React.ReactNode }) {
               if (!agent) {
                 throw new Error('UI SDK agent not mounted in browser');
               }
+              // @ui-sdk/core beta.17+ rejects the whole batch if any step carries unknown keys or
+              // non-array args, so normalize model output to exactly { ref, action, args? }.
               const steps = Array.isArray(args.steps)
-                ? (args.steps as AgentStep[])
+                ? (args.steps as Array<Record<string, unknown>>)
+                    .filter(
+                      (step) => typeof step?.ref === 'string' && typeof step?.action === 'string',
+                    )
+                    .map(
+                      (step): AgentStep => ({
+                        ref: step.ref as string,
+                        action: step.action as string,
+                        ...(Array.isArray(step.args) ? { args: step.args } : {}),
+                      }),
+                    )
                 : cmd.ref && typeof args.sdkAction === 'string'
                   ? [
                       {
@@ -716,6 +772,8 @@ export function UiAgentProvider({ children }: { children: React.ReactNode }) {
       lastSnapshot,
       auditLog,
       clearAuditLog,
+      undoableAgentChanges,
+      undoAgentChanges,
       requireApproval,
       setRequireApproval,
       webMcpEnabled,
@@ -730,6 +788,8 @@ export function UiAgentProvider({ children }: { children: React.ReactNode }) {
       lastSnapshot,
       auditLog,
       clearAuditLog,
+      undoableAgentChanges,
+      undoAgentChanges,
       requireApproval,
       setRequireApproval,
       webMcpEnabled,
@@ -766,6 +826,8 @@ export function UiBridgePopover({ className }: UiBridgePopoverProps) {
     setWebMcpEnabled,
     runDemo,
     snapshot,
+    undoableAgentChanges,
+    undoAgentChanges,
   } = useUiAgent();
 
   const [liveSnap, setLiveSnap] = React.useState<UiAgentSnapshot>(lastSnapshot);
@@ -856,6 +918,26 @@ export function UiBridgePopover({ className }: UiBridgePopoverProps) {
             <Play className="size-3.5" aria-hidden="true" />
             {isDemoRunning ? 'Operating UI…' : 'Demo Self-Operating UI'}
           </Button>
+          {undoableAgentChanges > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                void undoAgentChanges().then((notRestored) => {
+                  setLiveSnap(snapshot());
+                  if (notRestored > 0) {
+                    toast.warning(`${notRestored} agent change(s) could not be restored`);
+                  } else {
+                    toast.success('Reverted agent UI changes');
+                  }
+                });
+              }}
+              className="mt-1.5 w-full justify-center gap-1.5"
+            >
+              <Undo2 className="size-3.5" aria-hidden="true" />
+              Undo agent changes ({undoableAgentChanges})
+            </Button>
+          )}
         </div>
 
         <Separator />

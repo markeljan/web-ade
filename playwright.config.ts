@@ -1,6 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
 const PORT = Number(process.env.PLAYWRIGHT_PORT ?? '3107');
+const EMULATE_PORT = Number(process.env.PLAYWRIGHT_EMULATE_PORT ?? '4014');
 const BASE_URL = process.env.PLAYWRIGHT_BASE_URL ?? `http://127.0.0.1:${PORT}`;
 
 export default defineConfig({
@@ -31,10 +32,24 @@ export default defineConfig({
   ],
   webServer: process.env.PLAYWRIGHT_BASE_URL
     ? undefined
-    : {
-        command: `bun run start -- -H 127.0.0.1 -p ${PORT}`,
-        url: BASE_URL,
-        reuseExistingServer: !process.env.CI,
-        timeout: 60_000,
-      },
+    : [
+        {
+          // Deterministic OpenAI-compatible AI service (vercel-labs/emulate) — no keys, offline.
+          command: `bunx emulate start --service ai --port ${EMULATE_PORT} --seed emulate.config.yaml`,
+          url: `http://127.0.0.1:${EMULATE_PORT}/v1/models`,
+          reuseExistingServer: !process.env.CI,
+          timeout: 30_000,
+        },
+        {
+          command: `bun run start -- -H 127.0.0.1 -p ${PORT}`,
+          url: BASE_URL,
+          reuseExistingServer: !process.env.CI,
+          timeout: 60_000,
+          env: {
+            OPENAI_COMPATIBLE_BASE_URL: `http://127.0.0.1:${EMULATE_PORT}/v1`,
+            OPENAI_COMPATIBLE_MODEL: 'gpt-x',
+            OPENAI_COMPATIBLE_API_KEY: 'test',
+          },
+        },
+      ],
 });
