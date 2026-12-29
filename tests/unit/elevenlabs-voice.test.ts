@@ -34,7 +34,7 @@ describe('Direct ElevenLabs voice billing', () => {
     process.env.OPENAI_API_KEY = 'sk_never_use_for_voice';
     globalThis.fetch = (async () => {
       throw new Error('Unexpected upstream request');
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
   });
   afterEach(() => {
     globalThis.fetch = originalFetch;
@@ -82,7 +82,7 @@ describe('Direct ElevenLabs voice billing', () => {
         return Response.json({ text: 'Fixture transcript', language_code: 'eng' });
       }
       throw new Error('Unexpected endpoint');
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const synthesis = await speak(
       req('/api/voice/speak', {
         text: 'Fixture',
@@ -121,14 +121,14 @@ describe('Direct ElevenLabs voice billing', () => {
   });
   it('rejects untrusted signed URLs and never echoes the provider error or credentials', async () => {
     globalThis.fetch = (async () =>
-      Response.json({ signed_url: 'wss://not-elevenlabs.example/' })) as typeof fetch;
+      Response.json({ signed_url: 'wss://not-elevenlabs.example/' })) as unknown as typeof fetch;
     const bad = await token(
       req('/api/realtime/token', { elevenLabsApiKey: key, elevenLabsAgentId: agent }),
     );
     expect(bad.status).toBe(502);
     expect(await bad.text()).not.toContain('not-elevenlabs');
     globalThis.fetch = (async () =>
-      Response.json({ detail: key }, { status: 401 })) as typeof fetch;
+      Response.json({ detail: key }, { status: 401 })) as unknown as typeof fetch;
     const failure = await speak(req('/api/voice/speak', { text: 'Hello', elevenLabsApiKey: key }));
     expect(failure.status).toBe(502);
     expect(await failure.text()).not.toContain(key);
