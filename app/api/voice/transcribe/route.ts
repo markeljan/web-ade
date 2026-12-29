@@ -1,183 +1,66 @@
 import { metric } from '@vercel/functions';
-import { transcribe } from 'ai';
-import { NextResponse } from 'next/server';
-import { invalidateVercelGatewayCreditsCache, isUserTokenBillingError } from '@/lib/ai/credits';
-import {
-  ProviderCapabilityError,
-  ProviderNotConfiguredError,
-  type ProviderOverrideInput,
-  resolveTranscriptionModel,
-  type UserVercelAuth,
-} from '@/lib/ai/provider';
-import { getServerSession, updateVercelTokens } from '@/lib/auth/session';
+import { ELEVEN_API, STT_MODEL, voiceCredentials, voiceFallback } from '@/lib/voice/elevenlabs';
 
 export const maxDuration = 60;
-
-const MAX_AUDIO_BYTES = 25 * 1024 * 1024; // 25 MB
-
-function parseOverrideFromHeader(request: Request): ProviderOverrideInput | undefined {
-  const raw = request.headers.get('x-ade-provider-override');
-  if (!raw) {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(raw) as ProviderOverrideInput;
-    return parsed && typeof parsed === 'object' ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 
 export async function POST(request: Request): Promise<Response> {
-  const startedAt = performance.now();
-
   try {
-    const contentType = request.headers.get('content-type') ?? '';
-    let audioBytes: Uint8Array | null = null;
-    let modelId: string | undefined;
-    let override: ProviderOverrideInput | undefined = parseOverrideFromHeader(request);
-
-    if (contentType.includes('multipart/form-data')) {
-      const formData = await request.formData();
-      const file = formData.get('audio') ?? formData.get('file');
-      if (file instanceof Blob) {
-        if (file.size === 0) {
-          return NextResponse.json({ error: 'Audio file is empty.' }, { status: 400 });
-        }
-        if (file.size > MAX_AUDIO_BYTES) {
-          return NextResponse.json({ error: 'Audio exceeds 25 MB limit.' }, { status: 413 });
-        }
-        audioBytes = new Uint8Array(await file.arrayBuffer());
+    const type = request.headers.get('content-type') ?? '';
+    let file: Blob | null = null;
+    let key: string | undefined;
+    if (type.includes('multipart/form-data')) {
+      const form = await request.formData();
+      const audio = form.get('audio') ?? form.get('file');
+      if (audio instanceof Blob) file = audio;
+      const secret = form.get('elevenLabsApiKey');
+      if (typeof secret === 'string') key = secret;
+    } else if (type.includes('application/json')) {
+      const body = (await request.json()) as { audioBase64?: unknown; elevenLabsApiKey?: unknown };
+      if (typeof body.elevenLabsApiKey === 'string') key = body.elevenLabsApiKey;
+      if (
+        typeof body.audioBase64 === 'string' &&
+        body.audioBase64.length <= MAX_AUDIO_BYTES * 1.4
+      ) {
+        const buffer = Buffer.from(body.audioBase64.replace(/^data:[^;]+;base64,/, ''), 'base64');
+        file = new Blob([buffer], { type: 'audio/webm' });
       }
-      const rawModel = formData.get('modelId');
-      if (typeof rawModel === 'string' && rawModel.trim()) {
-        modelId = rawModel.trim();
-      }
-      const rawOverride = formData.get('providerOverride');
-      if (typeof rawOverride === 'string' && rawOverride.trim()) {
-        try {
-          override = JSON.parse(rawOverride) as ProviderOverrideInput;
-        } catch {
-          // Ignore malformed override JSON in multipart field.
-        }
-      }
-    } else if (contentType.includes('application/json')) {
-      const body = (await request.json().catch(() => ({}))) as {
-        audioBase64?: string;
-        modelId?: string;
-        providerOverride?: ProviderOverrideInput;
-      };
-      if (typeof body.audioBase64 === 'string' && body.audioBase64.trim()) {
-        const cleaned = body.audioBase64.replace(/^data:[^;]+;base64,/, '');
-        const buf = Buffer.from(cleaned, 'base64');
-        if (buf.byteLength > MAX_AUDIO_BYTES) {
-          return NextResponse.json({ error: 'Audio exceeds 25 MB limit.' }, { status: 413 });
-        }
-        audioBytes = new Uint8Array(buf);
-      }
-      modelId = body.modelId;
-      override = body.providerOverride ?? override;
     } else {
-      const buf = new Uint8Array(await request.arrayBuffer());
-      if (buf.byteLength > MAX_AUDIO_BYTES) {
-        return NextResponse.json({ error: 'Audio exceeds 25 MB limit.' }, { status: 413 });
-      }
-      if (buf.byteLength > 0) {
-        audioBytes = buf;
-      }
+      file = new Blob([await request.arrayBuffer()], { type: type || 'audio/webm' });
     }
-
-    if (!audioBytes || audioBytes.byteLength === 0) {
-      return NextResponse.json(
-        { error: 'Missing audio payload. Send multipart field "audio" or JSON "audioBase64".' },
-        { status: 400 },
-      );
-    }
-
-    const session = await getServerSession(request.headers);
-    const userVercelAuth: UserVercelAuth | undefined = session.vercelAuth
-      ? {
-          accessToken: session.vercelAuth.accessToken,
-          refreshToken: session.vercelAuth.refreshToken,
-          expiresAt: session.vercelAuth.expiresAt,
-          providerId: session.vercelAuth.providerId,
-          onRefreshed: async (tokens) => {
-            await updateVercelTokens(session.userId, {
-              accessToken: tokens.accessToken,
-              refreshToken: tokens.refreshToken,
-              expiresAt: tokens.expiresAt,
-              providerId: session.vercelAuth?.providerId,
-            });
-          },
-        }
-      : undefined;
-
-    const runTranscription = async (skipUserToken: boolean) => {
-      const resolved = await resolveTranscriptionModel({
-        modelId,
-        override,
-        userVercelAuth,
-        skipUserToken,
-      });
-
-      const result = await transcribe({
-        model: resolved.model,
-        audio: audioBytes,
-      });
-
-      return { resolved, result };
-    };
-
-    let output: Awaited<ReturnType<typeof runTranscription>>;
-    try {
-      output = await runTranscription(false);
-    } catch (error) {
-      if (userVercelAuth?.accessToken && isUserTokenBillingError(error)) {
-        invalidateVercelGatewayCreditsCache(userVercelAuth.accessToken);
-        output = await runTranscription(true);
-      } else {
-        throw error;
-      }
-    }
-
-    try {
-      metric('ade.voice.transcribe', 1, {
-        billing_source: output.resolved.billingSource,
-        outcome: 'ok',
-      });
-    } catch {
-      // Best-effort telemetry.
-    }
-
-    return NextResponse.json({
-      text: output.result.text,
-      language: output.result.language ?? null,
-      durationInSeconds: output.result.durationInSeconds ?? null,
-      segments: output.result.segments ?? [],
-      modelId: output.resolved.modelId,
-      billingSource: output.resolved.billingSource,
-      billingInfo: output.resolved.billingInfo,
-      latencyMs: Math.round(performance.now() - startedAt),
+    if (!file?.size) return voiceFallback('Missing audio payload.', 400);
+    if (file.size > MAX_AUDIO_BYTES) return voiceFallback('Audio exceeds 25 MB limit.', 413);
+    if (key && key.length > 512) return voiceFallback('Invalid ElevenLabs key.', 400);
+    const credentials = await voiceCredentials(request, key);
+    if (!credentials) return voiceFallback('Add an ElevenLabs API key to enable server dictation.');
+    const form = new FormData();
+    form.append('file', file, 'dictation.webm');
+    form.append('model_id', STT_MODEL);
+    const upstream = await fetch(`${ELEVEN_API}/speech-to-text`, {
+      method: 'POST',
+      headers: { 'xi-api-key': credentials.apiKey },
+      body: form,
+      signal: AbortSignal.timeout(45000),
+      redirect: 'error',
+      cache: 'no-store',
     });
-  } catch (error) {
-    if (error instanceof ProviderCapabilityError || error instanceof ProviderNotConfiguredError) {
-      return NextResponse.json(
-        {
-          error: error.message,
-          code: error.code,
-          fallback: 'web-speech',
-        },
-        { status: 501 },
-      );
-    }
-
+    if (!upstream.ok)
+      return voiceFallback('ElevenLabs transcription unavailable; check key and credits.', 502);
+    const data = (await upstream.json()) as { text?: unknown; language_code?: string };
+    if (typeof data.text !== 'string') return voiceFallback('Invalid transcript response.', 502);
     try {
-      metric('ade.voice.transcribe', 1, { outcome: 'error' });
-    } catch {
-      // Best-effort telemetry.
-    }
-
-    const message = error instanceof Error ? error.message : 'Transcription failed.';
-    return NextResponse.json({ error: message, fallback: 'web-speech' }, { status: 500 });
+      metric('ade.voice.transcribe', 1, { billing_source: credentials.source, outcome: 'ok' });
+    } catch {}
+    return Response.json(
+      {
+        text: data.text,
+        language: data.language_code ?? null,
+        modelId: STT_MODEL,
+        billingSource: credentials.source,
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  } catch {
+    return voiceFallback('ElevenLabs transcription failed.', 502);
   }
 }

@@ -1,8 +1,6 @@
 'use client';
 
-import { gateway } from '@ai-sdk/gateway';
-import { openai } from '@ai-sdk/openai';
-import { experimental_useRealtime } from '@ai-sdk/react';
+import type { VoiceConversation } from '@elevenlabs/client';
 import {
   AudioLines,
   Mic,
@@ -14,45 +12,16 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { ClientProviderSettings } from '@/components/ade/settings-dialog';
-import {
-  ELEVENLABS_VOICE_ID,
-  REALTIME_MODEL_ID,
-  REALTIME_OPENAI_DIRECT_MODEL_ID,
-} from '@/lib/ai/models';
 import { cn } from '@/lib/utils';
 
 export interface VoiceModalProps {
   open: boolean;
   onClose: () => void;
   onSendTranscript: (transcript: string) => void;
-  modelId?: string;
   providerSettings?: ClientProviderSettings;
-}
-
-function buildVoiceProviderOverride(
-  settings?: ClientProviderSettings,
-): Record<string, string> | undefined {
-  if (!settings) return undefined;
-  const out: Record<string, string> = {};
-  if (settings.mode && settings.mode !== 'auto') out.mode = settings.mode;
-  if (settings.customBaseUrl.trim()) {
-    out.baseUrl = settings.customBaseUrl.trim();
-    out.customBaseUrl = settings.customBaseUrl.trim();
-  }
-  if (settings.customApiKey.trim()) {
-    out.customApiKey = settings.customApiKey.trim();
-  }
-  if (settings.customModel.trim()) {
-    out.model = settings.customModel.trim();
-    out.customModel = settings.customModel.trim();
-  }
-  if (settings.byokApiKey.trim()) {
-    out.byokApiKey = settings.byokApiKey.trim();
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 interface TranscriptEntry {
@@ -61,489 +30,342 @@ interface TranscriptEntry {
   text: string;
   timestamp: number;
 }
-
-interface BrowserSpeechRecognitionResultEvent {
-  results: ArrayLike<{
-    isFinal: boolean;
-    0: { transcript: string };
-  }>;
-}
-
-interface BrowserSpeechRecognition {
+interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   lang: string;
-  onresult: ((e: BrowserSpeechRecognitionResultEvent) => void) | null;
-  onerror: ((e: { error?: string }) => void) | null;
+  onresult:
+    | ((event: {
+        resultIndex?: number;
+        results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+      }) => void)
+    | null;
+  onerror: ((event: { error?: string }) => void) | null;
   onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
+  start(): void;
+  stop(): void;
 }
 
-interface ActiveRealtimeConnection {
-  key: number;
-  attempt: number;
-  transport: 'gateway' | 'openai';
-  modelId: string;
-  websocket: string;
-  protocols?: string[];
-  pushToTalk: boolean;
-}
-
-function createClientRealtimeModel(transport: 'gateway' | 'openai', resolvedModelId: string) {
-  if (transport === 'openai') {
-    const cleanModel = resolvedModelId.replace(/^openai\//i, '') || REALTIME_OPENAI_DIRECT_MODEL_ID;
-    return openai.experimental_realtime(cleanModel);
-  }
-  return gateway.experimental_realtime(resolvedModelId || REALTIME_MODEL_ID);
-}
-
-const DEFAULT_GATEWAY_REALTIME_MODEL = gateway.experimental_realtime(REALTIME_MODEL_ID);
-
-const REALTIME_SESSION_CONFIG = {
-  instructions:
-    'You are Web ADE, a calm, concise voice coding and engineering partner. Keep answers brief, structured, and helpful.',
-};
-
-export function VoiceModal({
-  open,
-  onClose,
-  onSendTranscript,
-  modelId,
-  providerSettings,
-}: VoiceModalProps) {
-  const effectiveModelId = modelId?.trim() || REALTIME_MODEL_ID;
-  const providerOverride = useMemo(
-    () => buildVoiceProviderOverride(providerSettings),
-    [providerSettings],
-  );
+export function VoiceModal({ open, onClose, onSendTranscript, providerSettings }: VoiceModalProps) {
   const [mode, setMode] = useState<'realtime' | 'fallback'>('realtime');
-  const [activeConn, setActiveConn] = useState<ActiveRealtimeConnection | null>(null);
+  const [connection, setConnection] = useState<'disconnected' | 'connecting' | 'connected'>(
+    'disconnected',
+  );
   const [muted, setMuted] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   const [pushToTalk, setPushToTalk] = useState(false);
   const [pttHeld, setPttHeld] = useState(false);
   const [fallbackListening, setFallbackListening] = useState(false);
   const [fallbackSpeaking, setFallbackSpeaking] = useState(false);
-  const [fallbackTranscript, setFallbackTranscript] = useState<TranscriptEntry[]>([]);
+  const [transcriptEntries, setTranscriptEntries] = useState<TranscriptEntry[]>([]);
   const [interimText, setInterimText] = useState('');
   const [statusHint, setStatusHint] = useState(
-    'Tap Connect to start a live bidirectional voice session.',
+    'Tap Connect to start a direct ElevenLabs voice session.',
   );
-
-  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const conversationRef = useRef<VoiceConversation | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
-  const pendingConnectKeyRef = useRef<number | null>(null);
-  const connectAttemptRef = useRef(0);
-  const [requestingToken, setRequestingToken] = useState(false);
-
-  const realtimeModel = useMemo(() => {
-    if (!activeConn) return DEFAULT_GATEWAY_REALTIME_MODEL;
-    return createClientRealtimeModel(activeConn.transport, activeConn.modelId);
-  }, [activeConn]);
-
-  const realtimeApi = useMemo(
-    () =>
-      activeConn
-        ? { websocket: activeConn.websocket, protocols: activeConn.protocols }
-        : { token: '/api/realtime/token' },
-    [activeConn],
-  );
-
-  const sessionConfig = useMemo(
-    () => ({
-      ...REALTIME_SESSION_CONFIG,
-      ...(activeConn?.transport === 'openai' ? {} : { voice: ELEVENLABS_VOICE_ID }),
-      turnDetection: activeConn?.pushToTalk
-        ? { type: 'disabled' as const }
-        : activeConn?.transport === 'openai'
-          ? { type: 'server-vad' as const }
-          : { type: 'semantic-vad' as const },
-    }),
-    [activeConn?.transport, activeConn?.pushToTalk],
-  );
-
-  const realtime = experimental_useRealtime({
-    model: realtimeModel,
-    api: realtimeApi,
-    sessionConfig,
-    onError: (err) => {
-      setMode('fallback');
-      setStatusHint(
-        `Realtime WS unavailable (${err.message || 'using local Speech + TTS fallback'}).`,
-      );
-    },
-  });
-
-  // Merge realtime messages with local fallback entries
-  const transcriptEntries = useMemo<TranscriptEntry[]>(() => {
-    if (mode === 'fallback') return fallbackTranscript;
-    const fromRealtime: TranscriptEntry[] = [];
-    for (const msg of realtime.messages) {
-      const text = msg.parts
-        .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-        .map((p) => p.text)
-        .join(' ')
-        .trim();
-      if (!text) continue;
-      fromRealtime.push({
-        id: msg.id,
-        role: msg.role === 'user' ? 'user' : 'assistant',
-        text,
-        timestamp: Date.now(),
-      });
-    }
-    return fromRealtime.length > 0 ? fromRealtime : fallbackTranscript;
-  }, [mode, realtime.messages, fallbackTranscript]);
-
-  useEffect(() => {
-    if (transcriptEntries.length === 0 && interimText.length === 0) return;
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [transcriptEntries, interimText]);
+  const audioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
+  const speakAbortRef = useRef<AbortController | null>(null);
+  const attemptRef = useRef(0);
+  const connectingRef = useRef(false);
+  const sequenceRef = useRef(0);
 
   const stopFallbackSpeech = useCallback(() => {
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      // ignore
+    if (recognitionRef.current) {
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {}
     }
-    recognitionRef.current = null;
-    setFallbackListening(false);
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    speakAbortRef.current?.abort();
+    speakAbortRef.current = null;
+    if (audioRef.current) {
+      audioRef.current.audio.pause();
+      URL.revokeObjectURL(audioRef.current.url);
+      audioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window)
       window.speechSynthesis.cancel();
-    }
+    setFallbackListening(false);
     setFallbackSpeaking(false);
   }, []);
 
-  // Clean up only when closing an active session
-  const realtimeDisconnectRef = useRef(realtime.disconnect);
-  realtimeDisconnectRef.current = realtime.disconnect;
-  const realtimeStatus = realtime.status;
-  const wasOpenRef = useRef(open);
+  const handleDisconnect = useCallback(() => {
+    attemptRef.current++;
+    connectingRef.current = false;
+    const conversation = conversationRef.current;
+    conversationRef.current = null;
+    if (conversation) void conversation.endSession().catch(() => {});
+    stopFallbackSpeech();
+    setConnection('disconnected');
+    setSpeaking(false);
+    setPttHeld(false);
+    setStatusHint('Session ended.');
+  }, [stopFallbackSpeech]);
 
   useEffect(() => {
-    const closedNow = wasOpenRef.current && !open;
-    wasOpenRef.current = open;
-    if (!closedNow) return;
-    connectAttemptRef.current += 1;
-    pendingConnectKeyRef.current = null;
-    setRequestingToken(false);
-    if (realtimeStatus === 'connected' || realtimeStatus === 'connecting') {
-      realtimeDisconnectRef.current();
-    }
-    stopFallbackSpeech();
-  }, [open, realtimeStatus, stopFallbackSpeech]);
+    if (!open) handleDisconnect();
+  }, [open, handleDisconnect]);
+
+  useEffect(
+    () => () => {
+      attemptRef.current++;
+      const conversation = conversationRef.current;
+      conversationRef.current = null;
+      if (conversation) void conversation.endSession().catch(() => {});
+      stopFallbackSpeech();
+    },
+    [stopFallbackSpeech],
+  );
+
+  useEffect(() => {
+    if (transcriptEntries.length || interimText)
+      transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [transcriptEntries, interimText]);
 
   const speakAssistantReply = useCallback(
     async (text: string) => {
+      const attempt = attemptRef.current;
+      speakAbortRef.current?.abort();
+      const abort = new AbortController();
+      speakAbortRef.current = abort;
       setFallbackSpeaking(true);
       try {
         const res = await fetch('/api/voice/speak', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            ...(providerOverride ? { providerOverride } : {}),
-          }),
+          body: JSON.stringify({ text, elevenLabsApiKey: providerSettings?.elevenLabsApiKey }),
+          signal: abort.signal,
         });
         if (res.ok && res.headers.get('content-type')?.includes('audio')) {
           const blob = await res.blob();
+          if (abort.signal.aborted || attempt !== attemptRef.current) return;
           const url = URL.createObjectURL(blob);
           const audio = new Audio(url);
-          audio.onended = () => {
+          audioRef.current = { audio, url };
+          const finish = () => {
             URL.revokeObjectURL(url);
-            setFallbackSpeaking(false);
+            if (audioRef.current?.audio === audio) {
+              audioRef.current = null;
+              setFallbackSpeaking(false);
+            }
           };
-          audio.onerror = () => {
-            URL.revokeObjectURL(url);
-            setFallbackSpeaking(false);
-          };
-          await audio.play();
-          return;
+          audio.onended = finish;
+          audio.onerror = finish;
+          try {
+            await audio.play();
+            return;
+          } catch {
+            finish();
+          }
         }
-      } catch {
-        // Fall through to browser speechSynthesis
-      }
-
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.rate = 1.04;
-        utter.onend = () => setFallbackSpeaking(false);
-        utter.onerror = () => setFallbackSpeaking(false);
-        window.speechSynthesis.speak(utter);
-      } else {
-        setFallbackSpeaking(false);
-      }
+      } catch {}
+      if (abort.signal.aborted || attempt !== attemptRef.current) return;
+      if ('speechSynthesis' in window) {
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.onend = () => setFallbackSpeaking(false);
+        utterance.onerror = () => setFallbackSpeaking(false);
+        window.speechSynthesis.speak(utterance);
+      } else setFallbackSpeaking(false);
     },
-    [providerOverride],
+    [providerSettings?.elevenLabsApiKey],
   );
 
   const startFallbackListening = useCallback(() => {
-    if (typeof window === 'undefined') return;
     const win = window as unknown as {
-      SpeechRecognition?: new () => BrowserSpeechRecognition;
-      webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
     };
     const SpeechRec = win.SpeechRecognition ?? win.webkitSpeechRecognition;
     if (!SpeechRec) {
-      toast.error(
-        'Web Speech API is not supported in this browser. Configure AI Gateway or OpenAI Realtime token.',
+      setStatusHint(
+        'Browser dictation is not available. Configure ElevenLabs credentials in Settings.',
       );
       return;
     }
-
-    stopFallbackSpeech();
+    if (recognitionRef.current) return;
     const rec = new SpeechRec();
     rec.continuous = !pushToTalk;
     rec.interimResults = true;
     rec.lang = 'en-US';
     rec.onresult = (event) => {
       let interim = '';
-      let finalChunk = '';
-      for (let i = 0; i < event.results.length; i += 1) {
-        const res = event.results[i];
-        if (!res?.[0]) continue;
-        if (res.isFinal) {
-          finalChunk += res[0].transcript;
-        } else {
-          interim += res[0].transcript;
-        }
+      let final = '';
+      for (let i = event.resultIndex ?? 0; i < event.results.length; i++) {
+        const result = event.results[i];
+        if (result?.isFinal) final += result[0].transcript;
+        else if (result) interim += result[0].transcript;
       }
       setInterimText(interim);
-      if (finalChunk.trim()) {
-        const cleaned = finalChunk.trim();
-        setInterimText('');
-        setFallbackTranscript((prev) => [
+      if (final.trim()) {
+        const text = final.trim();
+        const ack = 'Captured. Send the transcript to chat when you are ready.';
+        setTranscriptEntries((prev) => [
           ...prev,
-          {
-            id: `u-${Date.now()}`,
-            role: 'user',
-            text: cleaned,
-            timestamp: Date.now(),
-          },
+          { id: `u-${sequenceRef.current++}`, role: 'user', text, timestamp: Date.now() },
+          { id: `a-${sequenceRef.current++}`, role: 'assistant', text: ack, timestamp: Date.now() },
         ]);
-        const ack = `Captured: "${cleaned}". Send the transcript to chat when you're ready for a full workspace action.`;
-        setFallbackTranscript((prev) => [
-          ...prev,
-          {
-            id: `a-${Date.now() + 1}`,
-            role: 'assistant',
-            text: ack,
-            timestamp: Date.now(),
-          },
-        ]);
+        // Stop browser dictation before playing an acknowledgement to avoid feedback.
+        rec.stop();
         void speakAssistantReply(ack);
       }
     };
-    rec.onerror = (ev) => {
-      setStatusHint(`Speech capture paused (${ev.error ?? 'mic error'}).`);
+    rec.onerror = (event) => {
+      setStatusHint(`Browser speech capture paused (${event.error ?? 'microphone error'}).`);
       setFallbackListening(false);
     };
     rec.onend = () => {
+      if (recognitionRef.current === rec) recognitionRef.current = null;
       setFallbackListening(false);
     };
     recognitionRef.current = rec;
-    rec.start();
-    setFallbackListening(true);
-    setStatusHint('Listening via Web Speech fallback…');
-  }, [pushToTalk, speakAssistantReply, stopFallbackSpeech]);
-
-  const realtimeConnectRef = useRef(realtime.connect);
-  realtimeConnectRef.current = realtime.connect;
-  const startFallbackListeningRef = useRef(startFallbackListening);
-  startFallbackListeningRef.current = startFallbackListening;
-
-  // Wait for the provider's actual session acknowledgement before showing
-  // Connected or opening the microphone. The SDK connect() resolves when the
-  // transport starts, not necessarily when the remote session is ready.
-  const resumeCaptureRef = useRef(realtime.resumeAudioCapture);
-  resumeCaptureRef.current = realtime.resumeAudioCapture;
-  useEffect(() => {
-    if (!activeConn || pendingConnectKeyRef.current !== activeConn.key) return;
-    pendingConnectKeyRef.current = null;
-    void realtimeConnectRef.current({ capture: false }).catch(() => {
-      if (activeConn.attempt !== connectAttemptRef.current) return;
-      setMode('fallback');
-      setStatusHint(
-        'Realtime connection unavailable — running in local Web Speech + TTS fallback.',
-      );
-      if (!activeConn.pushToTalk) startFallbackListeningRef.current();
-    });
-  }, [activeConn]);
-
-  useEffect(() => {
-    if (!open || mode !== 'realtime' || !activeConn || realtimeStatus !== 'connected') return;
-    if (activeConn.attempt !== connectAttemptRef.current) return;
-    setStatusHint(
-      `Live Realtime audio connected (${activeConn.transport === 'openai' ? 'OpenAI Direct' : 'AI Gateway'} · ${activeConn.modelId}).`,
-    );
-    if (!activeConn.pushToTalk) {
-      void resumeCaptureRef.current().catch(() => {
-        if (activeConn.attempt === connectAttemptRef.current) {
-          setMuted(true);
-          setStatusHint('Microphone access unavailable. Allow microphone access and tap unmute.');
-        }
-      });
+    try {
+      rec.start();
+      setFallbackListening(true);
+      setStatusHint('Listening via browser dictation…');
+    } catch {
+      recognitionRef.current = null;
+      setStatusHint('Browser microphone unavailable.');
     }
-  }, [activeConn, mode, open, realtimeStatus]);
+  }, [pushToTalk, speakAssistantReply]);
 
   const handleConnect = async () => {
-    if (requestingToken || realtime.status === 'connecting' || realtime.status === 'connected')
+    if (connectingRef.current || conversationRef.current) return;
+    const attempt = ++attemptRef.current;
+    if (pushToTalk) {
+      setMode('fallback');
+      setMuted(false);
+      setStatusHint('Hold to talk using browser dictation.');
       return;
-    const attempt = ++connectAttemptRef.current;
-    setRequestingToken(true);
-    setMuted(false);
+    }
+    stopFallbackSpeech();
+    connectingRef.current = true;
+    setConnection('connecting');
     setMode('realtime');
-    setStatusHint('Requesting ephemeral realtime token…');
+    setMuted(false);
+    setStatusHint('Requesting a private ElevenLabs session…');
+    const current = () => attempt === attemptRef.current;
     try {
-      const tokenRes = await fetch('/api/realtime/token', {
+      const res = await fetch('/api/realtime/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          modelId: effectiveModelId,
-          ...(providerOverride ? { providerOverride } : {}),
+          elevenLabsApiKey: providerSettings?.elevenLabsApiKey,
+          elevenLabsAgentId: providerSettings?.elevenLabsAgentId,
         }),
       });
-      if (attempt !== connectAttemptRef.current) return;
-      if (!tokenRes.ok) {
+      if (!current()) return;
+      const data = (await res.json()) as { signedUrl?: string; error?: string };
+      if (!res.ok || !data.signedUrl) {
         setMode('fallback');
-        setStatusHint(
-          'Realtime token not configured — switched seamlessly to Web Speech + TTS mode.',
-        );
-        if (!pushToTalk) startFallbackListening();
+        setConnection('disconnected');
+        setStatusHint(data.error || 'ElevenLabs unavailable. Browser dictation is available.');
+        startFallbackListening();
         return;
       }
-
-      const data = (await tokenRes.json()) as {
-        supported?: boolean;
-        transport?: 'gateway' | 'openai' | 'unsupported';
-        token?: string;
-        url?: string;
-        modelId?: string;
-        reason?: string;
-      };
-
-      if (attempt !== connectAttemptRef.current) return;
-      if (
-        !data.supported ||
-        !data.token ||
-        !data.url ||
-        (data.transport !== 'gateway' && data.transport !== 'openai')
-      ) {
-        setMode('fallback');
-        setStatusHint(
-          data.reason ||
-            'Realtime voice unavailable for this provider — switched to Web Speech + TTS mode.',
-        );
-        if (!pushToTalk) startFallbackListening();
+      const { Conversation } = await import('@elevenlabs/client');
+      if (!current()) return;
+      const conversation = await Conversation.startSession({
+        signedUrl: data.signedUrl,
+        connectionType: 'websocket',
+        textOnly: false,
+        onConversationCreated: (created) => {
+          if (!current()) {
+            void created.endSession().catch(() => {});
+            return;
+          }
+          conversationRef.current = created as VoiceConversation;
+        },
+        onConnect: () => {
+          if (!current()) return;
+          setConnection('connected');
+          setStatusHint('Live Realtime audio connected (ElevenLabs Direct).');
+        },
+        onDisconnect: () => {
+          if (!current()) return;
+          conversationRef.current = null;
+          setConnection('disconnected');
+          setSpeaking(false);
+          setStatusHint('Session ended.');
+        },
+        onError: () => {
+          if (!current()) return;
+          setStatusHint('ElevenLabs reported a voice error. End the session and reconnect.');
+        },
+        onModeChange: ({ mode: voiceMode }) => {
+          if (current()) setSpeaking(voiceMode === 'speaking');
+        },
+        onMessage: ({ message, role, event_id }) => {
+          if (!current() || !message.trim()) return;
+          const id = `${attempt}-${role}-${event_id}`;
+          setTranscriptEntries((prev) => [
+            ...prev.filter((entry) => entry.id !== id),
+            {
+              id,
+              role: role === 'user' ? 'user' : 'assistant',
+              text: message,
+              timestamp: Date.now(),
+            },
+          ]);
+        },
+        onMCPToolApprovalRequest: () => false,
+      });
+      if (!current()) {
+        await conversation.endSession();
         return;
       }
-
-      const resolvedModelId =
-        data.modelId ||
-        (data.transport === 'openai' ? REALTIME_OPENAI_DIRECT_MODEL_ID : effectiveModelId);
-      const clientModel = createClientRealtimeModel(data.transport, resolvedModelId);
-      const wsConfig = clientModel.getWebSocketConfig?.({
-        token: data.token,
-        url: data.url,
-      });
-
-      if (!wsConfig?.url) {
-        throw new Error('Realtime model failed to produce a WebSocket configuration.');
-      }
-
-      const key = Date.now();
-      pendingConnectKeyRef.current = key;
-      setActiveConn({
-        key,
-        attempt,
-        transport: data.transport,
-        modelId: resolvedModelId,
-        websocket: wsConfig.url,
-        protocols: wsConfig.protocols,
-        pushToTalk,
-      });
-      setStatusHint('Connecting to live realtime audio stream…');
+      conversationRef.current = conversation;
     } catch {
-      if (attempt !== connectAttemptRef.current) return;
+      if (!current()) return;
       setMode('fallback');
-      setStatusHint(
-        'Realtime connection unavailable — running in local Web Speech + TTS fallback.',
-      );
-      if (!pushToTalk) startFallbackListening();
+      setConnection('disconnected');
+      setStatusHint('ElevenLabs session unavailable. Browser dictation is available.');
+      startFallbackListening();
     } finally {
-      if (attempt === connectAttemptRef.current) setRequestingToken(false);
+      if (current()) connectingRef.current = false;
     }
   };
 
   const releasePushToTalk = () => {
     if (!pttHeld) return;
     setPttHeld(false);
-    if (mode === 'fallback') {
-      stopFallbackSpeech();
-    } else if (realtime.status === 'connected') {
-      realtime.stopAudioCapture();
-      realtime.commitAudio();
-      realtime.requestResponse();
-    }
-  };
-
-  const handleDisconnect = () => {
-    connectAttemptRef.current += 1;
-    pendingConnectKeyRef.current = null;
-    setRequestingToken(false);
-    if (realtime.status === 'connected' || realtime.status === 'connecting') {
-      realtime.disconnect();
-    }
-    stopFallbackSpeech();
-    setStatusHint('Session ended.');
+    recognitionRef.current?.stop();
   };
 
   const toggleMute = () => {
-    const nextMuted = !muted;
-    setMuted(nextMuted);
-    if (mode === 'realtime' && realtime.status === 'connected') {
-      if (nextMuted) {
-        realtime.stopAudioCapture();
-      } else if (!pushToTalk) {
-        void realtime.resumeAudioCapture().catch(() => setMuted(true));
-      }
-    } else if (mode === 'fallback') {
-      if (nextMuted) {
-        stopFallbackSpeech();
-      } else {
-        startFallbackListening();
-      }
-    }
+    const next = !muted;
+    setMuted(next);
+    if (conversationRef.current) conversationRef.current.setMicMuted(next);
+    else if (next) stopFallbackSpeech();
+    else if (!pushToTalk) startFallbackListening();
   };
 
   const handleSendToChat = () => {
-    const combined = transcriptEntries
+    const userText = transcriptEntries
       .filter((t) => t.role === 'user')
       .map((t) => t.text)
       .join('\n')
       .trim();
-    const fallbackAll = transcriptEntries
-      .map((t) => `${t.role === 'user' ? 'User' : 'Assistant'}: ${t.text}`)
-      .join('\n')
-      .trim();
-    const payload = combined || fallbackAll;
-    if (!payload) {
-      toast.info('No transcript captured yet.');
+    if (!userText) {
+      toast.info('No user transcript captured yet.');
       return;
     }
-    onSendTranscript(payload);
+    onSendTranscript(userText);
     handleDisconnect();
     onClose();
   };
 
   if (!open) return null;
 
-  const isConnected =
-    mode === 'realtime' ? realtime.status === 'connected' : fallbackListening || fallbackSpeaking;
-  const isConnecting = mode === 'realtime' && (requestingToken || realtime.status === 'connecting');
-  const isSpeaking = mode === 'realtime' ? realtime.isPlaying : fallbackSpeaking;
-  const isCapturing = mode === 'realtime' ? realtime.isCapturing && !muted : fallbackListening;
-
+  const isConnected = connection === 'connected' || fallbackListening || fallbackSpeaking;
+  const isConnecting = connection === 'connecting';
+  const isSpeaking = connection === 'connected' ? speaking : fallbackSpeaking;
+  const isCapturing = connection === 'connected' ? !muted : fallbackListening;
   return (
     <div
       role="dialog"
@@ -561,7 +383,7 @@ export function VoiceModal({
             <AudioLines className="h-4 w-4 text-[var(--accent)]" />
             <span className="text-sm font-semibold text-foreground">Live Realtime Voice</span>
             <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
-              {mode === 'realtime' ? 'AI SDK 7 Realtime' : 'Speech Fallback'}
+              {mode === 'realtime' ? 'ElevenLabs Direct' : 'Speech Fallback'}
             </span>
           </div>
           <button
@@ -682,7 +504,7 @@ export function VoiceModal({
                   : 'border-border text-muted-foreground hover:bg-muted hover:text-foreground',
               )}
             >
-              Push-to-Talk: {pushToTalk ? 'On' : 'Off'}
+              Push-to-Talk (browser): {pushToTalk ? 'On' : 'Off'}
             </button>
           </div>
 
@@ -691,19 +513,13 @@ export function VoiceModal({
               type="button"
               onMouseDown={() => {
                 setPttHeld(true);
-                if (mode === 'fallback') startFallbackListening();
-                else if (realtime.status === 'connected' && !muted) {
-                  void realtime.resumeAudioCapture().catch(() => setMuted(true));
-                }
+                if (!muted) startFallbackListening();
               }}
               onMouseUp={releasePushToTalk}
               onMouseLeave={releasePushToTalk}
               onTouchStart={() => {
                 setPttHeld(true);
-                if (mode === 'fallback') startFallbackListening();
-                else if (realtime.status === 'connected' && !muted) {
-                  void realtime.resumeAudioCapture().catch(() => setMuted(true));
-                }
+                if (!muted) startFallbackListening();
               }}
               onTouchEnd={releasePushToTalk}
               onTouchCancel={releasePushToTalk}
@@ -767,7 +583,7 @@ export function VoiceModal({
           <button
             type="button"
             onClick={() => {
-              setFallbackTranscript([]);
+              setTranscriptEntries([]);
               setInterimText('');
             }}
             disabled={transcriptEntries.length === 0}

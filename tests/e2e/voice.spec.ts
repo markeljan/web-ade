@@ -9,52 +9,64 @@ test.use({
   },
 });
 
-test('ElevenLabs voice starts only after a provider acknowledgement and closes cleanly', async ({
+test('direct ElevenLabs voice sends only voice credentials and handles a private session', async ({
   page,
 }) => {
-  const model = 'elevenlabs/eleven-realtime-v1-mini';
-  const events: Array<{ type: string; config?: unknown }> = [];
-  let requestedModel: string | undefined;
-  let closed = false;
-
+  const signedUrl =
+    'wss://api.elevenlabs.io/v1/convai/conversation?conversation_signature=synthetic';
+  let payload: Record<string, unknown> | undefined;
+  let initiated = false;
+  let ended = false;
+  await page.addInitScript(() => {
+    window.sessionStorage.setItem('web-ade:elevenlabs-key', 'xi_synthetic_voice_only');
+    window.localStorage.setItem(
+      'web-ade:provider-settings',
+      JSON.stringify({ elevenLabsAgentId: 'agent_fixture_123456' }),
+    );
+  });
   await page.route('**/api/realtime/token', async (route) => {
-    requestedModel = route.request().postDataJSON().modelId;
+    payload = route.request().postDataJSON();
     await route.fulfill({
       json: {
         supported: true,
-        transport: 'gateway',
-        modelId: model,
-        token: 'vcst_synthetic_test',
-        url: 'wss://voice-fixture.invalid/realtime',
+        transport: 'elevenlabs',
+        signedUrl,
+        billingSource: 'elevenlabs-byok',
       },
     });
   });
-
-  await page.routeWebSocket('wss://voice-fixture.invalid/realtime', (ws) => {
+  await page.routeWebSocket(/^wss:\/\/api\.elevenlabs\.io\/v1\/convai\/conversation/, (ws) => {
     ws.onMessage((message) => {
-      const event = JSON.parse(String(message));
-      events.push(event);
-      if (event.type === 'session-update') {
-        ws.send(JSON.stringify({ type: 'session-created', sessionId: 'fixture', raw: {} }));
+      const data = JSON.parse(String(message));
+      if (data.type === 'conversation_initiation_client_data') {
+        initiated = true;
+        ws.send(
+          JSON.stringify({
+            type: 'conversation_initiation_metadata',
+            conversation_initiation_metadata_event: {
+              conversation_id: 'conv_fixture',
+              agent_output_audio_format: 'pcm_16000',
+              user_input_audio_format: 'pcm_16000',
+            },
+          }),
+        );
       }
     });
     ws.onClose(() => {
-      closed = true;
+      ended = true;
     });
   });
-
   await page.goto('/');
   await page.getByRole('button', { name: 'Open Live Realtime Voice' }).click();
   const dialog = page.getByRole('dialog', { name: 'Live Realtime Voice' });
   await dialog.getByRole('button', { name: 'Connect Voice', exact: true }).last().click();
   await expect(dialog.getByText(/Live Realtime audio connected/)).toBeVisible();
-  expect(requestedModel).toBe(model);
-  expect(events.find((event) => event.type === 'session-update')?.config).toMatchObject({
-    voice: 'hpp4J3VqNfWAUOO0d1Us',
-    turnDetection: { type: 'semantic-vad' },
+  expect(initiated).toBe(true);
+  expect(payload).toEqual({
+    elevenLabsApiKey: 'xi_synthetic_voice_only',
+    elevenLabsAgentId: 'agent_fixture_123456',
   });
-  await expect.poll(() => events.some((event) => event.type === 'input-audio-append')).toBe(true);
   await dialog.getByRole('button', { name: 'End', exact: true }).click();
-  await expect.poll(() => closed).toBe(true);
+  await expect.poll(() => ended).toBe(true);
   await expect(dialog.getByText('Session ended.')).toBeVisible();
 });
