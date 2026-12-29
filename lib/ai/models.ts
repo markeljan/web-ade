@@ -15,18 +15,13 @@ const SPONSORED_MODEL_SET = new Set<string>(SPONSORED_MODEL_IDS);
 export const IMAGE_GATEWAY_MODEL_ID = 'openai/gpt-image-2';
 export const IMAGE_OPENAI_MODEL_ID = 'openai/gpt-image-2';
 export const STT_MODEL_ID = 'openai/gpt-transcribe';
-export const TTS_MODEL_ID = 'openai/tts-1';
-export const REALTIME_MODEL_ID = 'openai/gpt-realtime-2';
-export const REALTIME_OPENAI_DIRECT_MODEL_ID = 'gpt-realtime';
+export const TTS_MODEL_ID = 'elevenlabs/eleven-flash-v2.5';
+export const ELEVENLABS_VOICE_ID = 'hpp4J3VqNfWAUOO0d1Us';
+export const REALTIME_MODEL_ID = 'elevenlabs/eleven-realtime-v1-mini';
+// Direct OpenAI BYOK cannot pay for ElevenLabs: keep a supported compatibility path.
+export const REALTIME_OPENAI_DIRECT_MODEL_ID = 'gpt-realtime-2.1-mini';
 
-export const GATEWAY_REALTIME_MODEL_IDS = [
-  'openai/gpt-realtime-2',
-  'openai/gpt-realtime-2.1',
-  'openai/gpt-realtime-1.5',
-  'openai/gpt-realtime-mini',
-  'openai/gpt-live-1',
-  'openai/gpt-live-1.1',
-] as const;
+export const GATEWAY_REALTIME_MODEL_IDS = [REALTIME_MODEL_ID] as const;
 
 const GATEWAY_REALTIME_MODEL_SET = new Set<string>(GATEWAY_REALTIME_MODEL_IDS);
 
@@ -335,15 +330,16 @@ export function toGatewayRealtimeModelId(modelId?: string | null): string {
   return REALTIME_MODEL_ID;
 }
 
-/**
- * Coerce any requested model ID to a verified direct OpenAI Realtime model ID (`gpt-realtime`).
- */
+/** Keep direct OpenAI-only credentials on a supported Realtime compatibility model. */
 export function toOpenAIDirectRealtimeModelId(modelId?: string | null): string {
-  const trimmed = modelId?.trim();
-  if (trimmed === REALTIME_OPENAI_DIRECT_MODEL_ID || trimmed === 'openai/gpt-realtime') {
-    return REALTIME_OPENAI_DIRECT_MODEL_ID;
-  }
-  return REALTIME_OPENAI_DIRECT_MODEL_ID;
+  const trimmed = modelId?.trim().replace(/^openai\//, '');
+  return trimmed === 'gpt-realtime-2.1' ? trimmed : REALTIME_OPENAI_DIRECT_MODEL_ID;
+}
+
+/** The older OpenAI named voices are not ElevenLabs IDs. */
+export function toElevenLabsVoiceId(voice?: string | null): string {
+  const trimmed = voice?.trim();
+  return trimmed && /^[A-Za-z0-9]{20}$/.test(trimmed) ? trimmed : ELEVENLABS_VOICE_ID;
 }
 
 /** Group curated catalog entries by provider family (Anthropic & OpenAI) for model picker UIs. */

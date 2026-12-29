@@ -600,7 +600,11 @@ type InternalResolvedBackend =
     };
 
 async function resolveBackend(
-  opts: ResolveProviderOptions & { allowCustom?: boolean; defaultModelOverride?: string } = {},
+  opts: ResolveProviderOptions & {
+    allowCustom?: boolean;
+    defaultModelOverride?: string;
+    preferGatewayForVoice?: boolean;
+  } = {},
 ): Promise<InternalResolvedBackend> {
   const allowCustom = opts.allowCustom ?? true;
   const explicitModelId = trimNonEmpty(opts.modelId);
@@ -637,10 +641,13 @@ async function resolveBackend(
   // -------------------------------------------------------------------------
   if (parsed.byokApiKey && parsed.byokKind) {
     if (parsed.byokKind === 'gateway') {
-      const allowed = resolveAllowedProviderModelId(
-        explicitModelId ?? opts.defaultModelOverride ?? DEFAULT_MODEL_ID,
-        DEFAULT_MODEL_ID,
-      );
+      const allowed =
+        opts.preferGatewayForVoice && explicitModelId
+          ? { modelId: explicitModelId, reason: undefined }
+          : resolveAllowedProviderModelId(
+              explicitModelId ?? opts.defaultModelOverride ?? DEFAULT_MODEL_ID,
+              DEFAULT_MODEL_ID,
+            );
       if (allowed.reason) {
         fallbackNotes.push(allowed.reason);
       }
@@ -663,7 +670,7 @@ async function resolveBackend(
 
     const requested = explicitModelId ?? opts.defaultModelOverride ?? DEFAULT_OPENAI_MODEL_ID;
     const directModelId = toOpenAIDirectModelId(requested);
-    if (explicitModelId && !isOpenAIModelId(explicitModelId)) {
+    if (!opts.preferGatewayForVoice && explicitModelId && !isOpenAIModelId(explicitModelId)) {
       fallbackNotes.push(
         `Mapped ${explicitModelId} to ${directModelId} for your direct OpenAI API key.`,
       );
@@ -716,10 +723,13 @@ async function resolveBackend(
   if (!opts.skipUserToken && opts.userVercelAuth?.accessToken) {
     const userOAuth = await resolveUserVercelOAuthToken(opts.userVercelAuth, parsed.teamIdOrSlug);
     if (userOAuth.usable && userOAuth.accessToken) {
-      const allowed = resolveAllowedProviderModelId(
-        explicitModelId ?? opts.defaultModelOverride ?? DEFAULT_MODEL_ID,
-        DEFAULT_MODEL_ID,
-      );
+      const allowed =
+        opts.preferGatewayForVoice && explicitModelId
+          ? { modelId: explicitModelId, reason: undefined }
+          : resolveAllowedProviderModelId(
+              explicitModelId ?? opts.defaultModelOverride ?? DEFAULT_MODEL_ID,
+              DEFAULT_MODEL_ID,
+            );
       if (allowed.reason) {
         fallbackNotes.push(allowed.reason);
       }
@@ -758,8 +768,11 @@ async function resolveBackend(
   // -------------------------------------------------------------------------
   if (env.openAIKey) {
     const wantsAnthropic = Boolean(explicitModelId && isAnthropicModelId(explicitModelId));
-    if (!wantsAnthropic || !hasGatewayHostFallback) {
-      const sponsored = resolveSponsoredModelId(explicitModelId, { openaiOnly: true });
+    if ((!wantsAnthropic && !opts.preferGatewayForVoice) || !hasGatewayHostFallback) {
+      const sponsored = resolveSponsoredModelId(
+        opts.preferGatewayForVoice ? undefined : explicitModelId,
+        { openaiOnly: true },
+      );
       const directModelId = stripProviderPrefix(sponsored.modelId);
 
       if (sponsored.reason) {
@@ -778,7 +791,9 @@ async function resolveBackend(
     }
 
     fallbackNotes.push(
-      `Routed Anthropic request via AI Gateway (host OPENAI_API_KEY remains primary for OpenAI models).`,
+      opts.preferGatewayForVoice
+        ? 'Routed ElevenLabs voice via AI Gateway (host OpenAI remains primary for OpenAI models).'
+        : 'Routed Anthropic request via AI Gateway (host OPENAI_API_KEY remains primary for OpenAI models).',
     );
   }
 
@@ -786,7 +801,10 @@ async function resolveBackend(
   // Tier 4 — Host Sponsor `AI_GATEWAY_API_KEY` (strictly Haiku 5.5 + GPT-6 Luna)
   // -------------------------------------------------------------------------
   if (env.gatewayKey) {
-    const sponsored = resolveSponsoredModelId(explicitModelId ?? opts.defaultModelOverride);
+    const sponsored =
+      opts.preferGatewayForVoice && explicitModelId
+        ? { modelId: explicitModelId, reason: undefined }
+        : resolveSponsoredModelId(explicitModelId ?? opts.defaultModelOverride);
     if (sponsored.reason) {
       fallbackNotes.push(sponsored.reason);
     }
@@ -805,7 +823,10 @@ async function resolveBackend(
   // Tier 5 — Vercel Project OIDC (`VERCEL_OIDC_TOKEN`) (strictly Haiku 5.5 + GPT-6 Luna)
   // -------------------------------------------------------------------------
   if (env.hasOidcRuntime) {
-    const sponsored = resolveSponsoredModelId(explicitModelId ?? opts.defaultModelOverride);
+    const sponsored =
+      opts.preferGatewayForVoice && explicitModelId
+        ? { modelId: explicitModelId, reason: undefined }
+        : resolveSponsoredModelId(explicitModelId ?? opts.defaultModelOverride);
     if (sponsored.reason) {
       fallbackNotes.push(sponsored.reason);
     }
@@ -1018,20 +1039,17 @@ export async function resolveTranscriptionModel(
   );
 }
 
-/**
- * Resolve a server-side text-to-speech `SpeechModel` for AI SDK 7 `generateSpeech()`.
- * Falls through custom OpenAI-compatible endpoints to Tier 2b/3/4/5 when available.
- */
+/** Resolve ElevenLabs speech through Gateway; OpenAI-only credentials use browser fallback. */
 export async function resolveSpeechModel(
   opts: ResolveProviderOptions = {},
 ): Promise<ResolvedSpeechModel> {
-  const requested = trimNonEmpty(opts.modelId);
   let backend: InternalResolvedBackend;
 
   try {
     backend = await resolveBackend({
       ...opts,
-      modelId: requested ?? TTS_MODEL_ID,
+      modelId: TTS_MODEL_ID,
+      preferGatewayForVoice: true,
       allowCustom: false,
     });
   } catch (error) {
@@ -1051,24 +1069,20 @@ export async function resolveSpeechModel(
   emitProviderMetric(backend.billingSource);
 
   if (backend.kind === 'openai') {
-    const directTtsId =
-      requested && isOpenAIModelId(requested) ? stripProviderPrefix(requested) : 'tts-1';
-    return {
-      model: backend.provider.speech(directTtsId),
-      modelId: directTtsId,
-      billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
-      fallbackReason: backend.fallbackReason,
-    };
+    // Never silently switch a user's OpenAI key to host-sponsored Gateway billing.
+    throw new ProviderCapabilityError(
+      backend.billingSource,
+      'ElevenLabs speech requires AI Gateway credentials; using browser speech synthesis instead.',
+    );
   }
 
   if (backend.kind === 'gateway') {
-    const ttsId = requested ?? TTS_MODEL_ID;
+    const ttsId = TTS_MODEL_ID;
     return {
       model: backend.provider.speechModel(ttsId),
       modelId: ttsId,
       billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
+      billingInfo: { ...backend.billingInfo, detail: ttsId },
       fallbackReason: backend.fallbackReason,
     };
   }
@@ -1094,6 +1108,7 @@ export async function resolveRealtimeTokenConfig(
     backend = await resolveBackend({
       ...opts,
       modelId: gatewayRealtimeModelId,
+      preferGatewayForVoice: true,
       allowCustom: false,
     });
   } catch (error) {
@@ -1124,7 +1139,7 @@ export async function resolveRealtimeTokenConfig(
       transport: 'gateway',
       modelId: gatewayRealtimeModelId,
       billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
+      billingInfo: { ...backend.billingInfo, detail: gatewayRealtimeModelId },
       fallbackReason: backend.fallbackReason,
       mintToken: async (tokenOpts) => {
         const result = await backend.provider.experimental_realtime.getToken({
@@ -1148,7 +1163,7 @@ export async function resolveRealtimeTokenConfig(
       transport: 'openai',
       modelId: directRealtimeId,
       billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
+      billingInfo: { ...backend.billingInfo, detail: directRealtimeId },
       fallbackReason: backend.fallbackReason,
       mintToken: async (tokenOpts) => {
         const result = await backend.provider.experimental_realtime.getToken({

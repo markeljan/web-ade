@@ -17,7 +17,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { ClientProviderSettings } from '@/components/ade/settings-dialog';
-import { REALTIME_MODEL_ID } from '@/lib/ai/models';
+import {
+  ELEVENLABS_VOICE_ID,
+  REALTIME_MODEL_ID,
+  REALTIME_OPENAI_DIRECT_MODEL_ID,
+} from '@/lib/ai/models';
 import { cn } from '@/lib/utils';
 
 export interface VoiceModalProps {
@@ -78,15 +82,17 @@ interface BrowserSpeechRecognition {
 
 interface ActiveRealtimeConnection {
   key: number;
+  attempt: number;
   transport: 'gateway' | 'openai';
   modelId: string;
   websocket: string;
   protocols?: string[];
+  pushToTalk: boolean;
 }
 
 function createClientRealtimeModel(transport: 'gateway' | 'openai', resolvedModelId: string) {
   if (transport === 'openai') {
-    const cleanModel = resolvedModelId.replace(/^openai\//i, '') || 'gpt-realtime';
+    const cleanModel = resolvedModelId.replace(/^openai\//i, '') || REALTIME_OPENAI_DIRECT_MODEL_ID;
     return openai.experimental_realtime(cleanModel);
   }
   return gateway.experimental_realtime(resolvedModelId || REALTIME_MODEL_ID);
@@ -127,6 +133,8 @@ export function VoiceModal({
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const pendingConnectKeyRef = useRef<number | null>(null);
+  const connectAttemptRef = useRef(0);
+  const [requestingToken, setRequestingToken] = useState(false);
 
   const realtimeModel = useMemo(() => {
     if (!activeConn) return DEFAULT_GATEWAY_REALTIME_MODEL;
@@ -141,10 +149,23 @@ export function VoiceModal({
     [activeConn],
   );
 
+  const sessionConfig = useMemo(
+    () => ({
+      ...REALTIME_SESSION_CONFIG,
+      ...(activeConn?.transport === 'openai' ? {} : { voice: ELEVENLABS_VOICE_ID }),
+      turnDetection: activeConn?.pushToTalk
+        ? { type: 'disabled' as const }
+        : activeConn?.transport === 'openai'
+          ? { type: 'server-vad' as const }
+          : { type: 'semantic-vad' as const },
+    }),
+    [activeConn?.transport, activeConn?.pushToTalk],
+  );
+
   const realtime = experimental_useRealtime({
     model: realtimeModel,
     api: realtimeApi,
-    sessionConfig: REALTIME_SESSION_CONFIG,
+    sessionConfig,
     onError: (err) => {
       setMode('fallback');
       setStatusHint(
@@ -203,6 +224,9 @@ export function VoiceModal({
     const closedNow = wasOpenRef.current && !open;
     wasOpenRef.current = open;
     if (!closedNow) return;
+    connectAttemptRef.current += 1;
+    pendingConnectKeyRef.current = null;
+    setRequestingToken(false);
     if (realtimeStatus === 'connected' || realtimeStatus === 'connecting') {
       realtimeDisconnectRef.current();
     }
@@ -328,27 +352,46 @@ export function VoiceModal({
   const startFallbackListeningRef = useRef(startFallbackListening);
   startFallbackListeningRef.current = startFallbackListening;
 
-  // Connect once useRealtime has initialized the matching transport/model store
+  // Wait for the provider's actual session acknowledgement before showing
+  // Connected or opening the microphone. The SDK connect() resolves when the
+  // transport starts, not necessarily when the remote session is ready.
+  const resumeCaptureRef = useRef(realtime.resumeAudioCapture);
+  resumeCaptureRef.current = realtime.resumeAudioCapture;
   useEffect(() => {
     if (!activeConn || pendingConnectKeyRef.current !== activeConn.key) return;
     pendingConnectKeyRef.current = null;
-    void realtimeConnectRef
-      .current()
-      .then(() => {
-        setStatusHint(
-          `Live Realtime audio connected (${activeConn.transport === 'openai' ? 'OpenAI Direct' : 'AI Gateway'} · ${activeConn.modelId}).`,
-        );
-      })
-      .catch(() => {
-        setMode('fallback');
-        setStatusHint(
-          'Realtime connection unavailable — running in local Web Speech + TTS fallback.',
-        );
-        startFallbackListeningRef.current();
-      });
+    void realtimeConnectRef.current({ capture: false }).catch(() => {
+      if (activeConn.attempt !== connectAttemptRef.current) return;
+      setMode('fallback');
+      setStatusHint(
+        'Realtime connection unavailable — running in local Web Speech + TTS fallback.',
+      );
+      if (!activeConn.pushToTalk) startFallbackListeningRef.current();
+    });
   }, [activeConn]);
 
+  useEffect(() => {
+    if (!open || mode !== 'realtime' || !activeConn || realtimeStatus !== 'connected') return;
+    if (activeConn.attempt !== connectAttemptRef.current) return;
+    setStatusHint(
+      `Live Realtime audio connected (${activeConn.transport === 'openai' ? 'OpenAI Direct' : 'AI Gateway'} · ${activeConn.modelId}).`,
+    );
+    if (!activeConn.pushToTalk) {
+      void resumeCaptureRef.current().catch(() => {
+        if (activeConn.attempt === connectAttemptRef.current) {
+          setMuted(true);
+          setStatusHint('Microphone access unavailable. Allow microphone access and tap unmute.');
+        }
+      });
+    }
+  }, [activeConn, mode, open, realtimeStatus]);
+
   const handleConnect = async () => {
+    if (requestingToken || realtime.status === 'connecting' || realtime.status === 'connected')
+      return;
+    const attempt = ++connectAttemptRef.current;
+    setRequestingToken(true);
+    setMuted(false);
     setMode('realtime');
     setStatusHint('Requesting ephemeral realtime token…');
     try {
@@ -360,12 +403,13 @@ export function VoiceModal({
           ...(providerOverride ? { providerOverride } : {}),
         }),
       });
+      if (attempt !== connectAttemptRef.current) return;
       if (!tokenRes.ok) {
         setMode('fallback');
         setStatusHint(
           'Realtime token not configured — switched seamlessly to Web Speech + TTS mode.',
         );
-        startFallbackListening();
+        if (!pushToTalk) startFallbackListening();
         return;
       }
 
@@ -378,6 +422,7 @@ export function VoiceModal({
         reason?: string;
       };
 
+      if (attempt !== connectAttemptRef.current) return;
       if (
         !data.supported ||
         !data.token ||
@@ -389,12 +434,13 @@ export function VoiceModal({
           data.reason ||
             'Realtime voice unavailable for this provider — switched to Web Speech + TTS mode.',
         );
-        startFallbackListening();
+        if (!pushToTalk) startFallbackListening();
         return;
       }
 
       const resolvedModelId =
-        data.modelId || (data.transport === 'openai' ? 'gpt-realtime' : effectiveModelId);
+        data.modelId ||
+        (data.transport === 'openai' ? REALTIME_OPENAI_DIRECT_MODEL_ID : effectiveModelId);
       const clientModel = createClientRealtimeModel(data.transport, resolvedModelId);
       const wsConfig = clientModel.getWebSocketConfig?.({
         token: data.token,
@@ -409,18 +455,23 @@ export function VoiceModal({
       pendingConnectKeyRef.current = key;
       setActiveConn({
         key,
+        attempt,
         transport: data.transport,
         modelId: resolvedModelId,
         websocket: wsConfig.url,
         protocols: wsConfig.protocols,
+        pushToTalk,
       });
       setStatusHint('Connecting to live realtime audio stream…');
     } catch {
+      if (attempt !== connectAttemptRef.current) return;
       setMode('fallback');
       setStatusHint(
         'Realtime connection unavailable — running in local Web Speech + TTS fallback.',
       );
-      startFallbackListening();
+      if (!pushToTalk) startFallbackListening();
+    } finally {
+      if (attempt === connectAttemptRef.current) setRequestingToken(false);
     }
   };
 
@@ -437,6 +488,9 @@ export function VoiceModal({
   };
 
   const handleDisconnect = () => {
+    connectAttemptRef.current += 1;
+    pendingConnectKeyRef.current = null;
+    setRequestingToken(false);
     if (realtime.status === 'connected' || realtime.status === 'connecting') {
       realtime.disconnect();
     }
@@ -450,8 +504,8 @@ export function VoiceModal({
     if (mode === 'realtime' && realtime.status === 'connected') {
       if (nextMuted) {
         realtime.stopAudioCapture();
-      } else {
-        void realtime.resumeAudioCapture();
+      } else if (!pushToTalk) {
+        void realtime.resumeAudioCapture().catch(() => setMuted(true));
       }
     } else if (mode === 'fallback') {
       if (nextMuted) {
@@ -486,7 +540,7 @@ export function VoiceModal({
 
   const isConnected =
     mode === 'realtime' ? realtime.status === 'connected' : fallbackListening || fallbackSpeaking;
-  const isConnecting = mode === 'realtime' && realtime.status === 'connecting';
+  const isConnecting = mode === 'realtime' && (requestingToken || realtime.status === 'connecting');
   const isSpeaking = mode === 'realtime' ? realtime.isPlaying : fallbackSpeaking;
   const isCapturing = mode === 'realtime' ? realtime.isCapturing && !muted : fallbackListening;
 
@@ -550,6 +604,7 @@ export function VoiceModal({
             <button
               type="button"
               onClick={isConnected ? toggleMute : () => void handleConnect()}
+              disabled={isConnecting}
               className={cn(
                 'relative z-10 flex h-24 w-24 items-center justify-center rounded-full shadow-lg transition-transform duration-300 active:scale-95',
                 isSpeaking
@@ -619,6 +674,7 @@ export function VoiceModal({
             <button
               type="button"
               onClick={() => setPushToTalk((v) => !v)}
+              disabled={isConnected || isConnecting}
               className={cn(
                 'rounded-full border px-3 py-1.5 text-xs font-medium transition-colors',
                 pushToTalk
@@ -636,8 +692,8 @@ export function VoiceModal({
               onMouseDown={() => {
                 setPttHeld(true);
                 if (mode === 'fallback') startFallbackListening();
-                else if (realtime.status === 'connected') {
-                  void realtime.resumeAudioCapture();
+                else if (realtime.status === 'connected' && !muted) {
+                  void realtime.resumeAudioCapture().catch(() => setMuted(true));
                 }
               }}
               onMouseUp={releasePushToTalk}
@@ -645,8 +701,8 @@ export function VoiceModal({
               onTouchStart={() => {
                 setPttHeld(true);
                 if (mode === 'fallback') startFallbackListening();
-                else if (realtime.status === 'connected') {
-                  void realtime.resumeAudioCapture();
+                else if (realtime.status === 'connected' && !muted) {
+                  void realtime.resumeAudioCapture().catch(() => setMuted(true));
                 }
               }}
               onTouchEnd={releasePushToTalk}

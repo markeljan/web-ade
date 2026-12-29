@@ -3,6 +3,7 @@ import { generateSpeech } from 'ai';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { invalidateVercelGatewayCreditsCache, isUserTokenBillingError } from '@/lib/ai/credits';
+import { toElevenLabsVoiceId } from '@/lib/ai/models';
 import {
   ProviderCapabilityError,
   ProviderNotConfiguredError,
@@ -34,7 +35,7 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
 
-    const { text, voice = 'alloy', speed, modelId, instructions, providerOverride } = parsed.data;
+    const { text, voice, speed, modelId, providerOverride } = parsed.data;
     const override = providerOverride as ProviderOverrideInput | undefined;
 
     const session = await getServerSession(request.headers);
@@ -66,10 +67,9 @@ export async function POST(request: Request): Promise<Response> {
       const result = await generateSpeech({
         model: resolved.model,
         text,
-        voice,
+        voice: toElevenLabsVoiceId(voice),
         outputFormat: 'mp3',
-        ...(speed !== undefined ? { speed } : {}),
-        ...(instructions ? { instructions } : {}),
+        ...(speed !== undefined ? { speed: Math.min(1.2, Math.max(0.7, speed)) } : {}),
       });
 
       return { resolved, result };

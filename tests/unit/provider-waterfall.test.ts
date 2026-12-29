@@ -5,6 +5,8 @@ import {
   GET as getProviderStatus,
   POST as postProviderStatus,
 } from '@/app/api/provider/status/route';
+import { POST as mintRealtime } from '@/app/api/realtime/token/route';
+import { POST as speak } from '@/app/api/voice/speak/route';
 import {
   checkVercelGatewayCredits,
   invalidateVercelGatewayCreditsCache,
@@ -16,18 +18,24 @@ import {
   DEFAULT_OPENAI_MODEL_ID,
   DEFAULT_SPONSORED_MODEL_ID,
   DEFAULT_SPONSORED_OPENAI_MODEL_ID,
+  ELEVENLABS_VOICE_ID,
   FAST_MODEL_ID,
   FAST_OPENAI_MODEL_ID,
   MODEL_CATALOG,
+  REALTIME_MODEL_ID,
+  REALTIME_OPENAI_DIRECT_MODEL_ID,
   SPONSORED_MODEL_IDS,
+  TTS_MODEL_ID,
   toOpenAIDirectModelId,
 } from '@/lib/ai/models';
 import {
   getProviderDiagnostics,
+  ProviderCapabilityError,
   ProviderNotConfiguredError,
   resolveFastLanguageModel,
   resolveLanguageModel,
   resolveRealtimeTokenConfig,
+  resolveSpeechModel,
   type UserVercelAuth,
 } from '@/lib/ai/provider';
 
@@ -560,7 +568,7 @@ describe('5-tier provider & billing waterfall', () => {
     });
     expect(gwRealtime.supported).toBe(true);
     expect(gwRealtime.transport).toBe('gateway');
-    expect(gwRealtime.modelId).toBe('openai/gpt-realtime-2');
+    expect(gwRealtime.modelId).toBe(REALTIME_MODEL_ID);
 
     delete process.env.AI_GATEWAY_API_KEY;
     process.env.OPENAI_API_KEY = 'sk-realtime-openai';
@@ -569,7 +577,91 @@ describe('5-tier provider & billing waterfall', () => {
     });
     expect(openaiRealtime.supported).toBe(true);
     expect(openaiRealtime.transport).toBe('openai');
-    expect(openaiRealtime.modelId).toBe('gpt-realtime');
+    expect(openaiRealtime.modelId).toBe(REALTIME_OPENAI_DIRECT_MODEL_ID);
+  });
+
+  it('routes both voice features to ElevenLabs without changing chat sponsor priority', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'vck_voice';
+    process.env.OPENAI_API_KEY = 'sk_host_chat';
+    const chat = await resolveLanguageModel({ modelId: 'openai/gpt-6-luna' });
+    expect(chat.billingSource).toBe('sponsor-openai');
+    const speech = await resolveSpeechModel({ modelId: 'openai/tts-1' });
+    expect(speech.modelId).toBe(TTS_MODEL_ID);
+    expect(speech.billingSource).toBe('sponsor-gateway');
+    const realtime = await resolveRealtimeTokenConfig({ modelId: 'openai/gpt-realtime' });
+    expect(realtime.modelId).toBe(REALTIME_MODEL_ID);
+    expect(realtime.billingSource).toBe('sponsor-gateway');
+  });
+
+  it('respects a direct OpenAI BYOK key without silently billing the host for ElevenLabs', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'vck_host';
+    const override = { byokApiKey: 'sk_user_voice' };
+    await expect(resolveSpeechModel({ override })).rejects.toBeInstanceOf(ProviderCapabilityError);
+    const fallback = await speak(
+      new Request('http://localhost/api/voice/speak', {
+        method: 'POST',
+        body: JSON.stringify({ text: 'Synthetic fixture', providerOverride: override }),
+      }),
+    );
+    expect(fallback.status).toBe(501);
+    expect(await fallback.json()).toMatchObject({ fallback: 'browser-speech-synthesis' });
+    const realtime = await resolveRealtimeTokenConfig({ override });
+    expect(realtime.billingSource).toBe('user-byok-openai');
+    expect(realtime.modelId).toBe(REALTIME_OPENAI_DIRECT_MODEL_ID);
+  });
+
+  it('returns actual audio bytes and an ephemeral token through the public voice routes with mocked Gateway', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'vck_synthetic_host';
+    const calls: Array<{ path: string; model: string | null; body: Record<string, unknown> }> = [];
+    setMockFetch(async (input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+      );
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const model = new Headers(init?.headers).get('ai-model-id');
+      calls.push({ path: url.pathname, model, body });
+      if (url.pathname.endsWith('/speech-model')) {
+        return Response.json({ audio: 'SUQz', warnings: [] });
+      }
+      if (url.pathname.endsWith('/realtime/client-secrets')) {
+        return Response.json({ token: 'vcst_synthetic_short_lived', expiresAt: 1900000000 });
+      }
+      throw new Error('Unexpected network request in voice fixture');
+    });
+    const speech = await speak(
+      new Request('http://localhost/api/voice/speak', {
+        method: 'POST',
+        body: JSON.stringify({
+          text: 'Synthetic fixture',
+          voice: 'alloy',
+          modelId: 'openai/tts-1',
+        }),
+      }),
+    );
+    expect(speech.status).toBe(200);
+    expect(speech.headers.get('x-ade-model-id')).toBe(TTS_MODEL_ID);
+    expect(speech.headers.get('content-type')).toContain('audio');
+    expect(new TextDecoder().decode(await speech.arrayBuffer())).toBe('ID3');
+    expect(calls[0]?.model).toBe(TTS_MODEL_ID);
+    expect(calls[0]?.body.voice).toBe(ELEVENLABS_VOICE_ID);
+
+    const token = await mintRealtime(
+      new Request('http://localhost/api/realtime/token', {
+        method: 'POST',
+        body: JSON.stringify({ modelId: 'openai/gpt-realtime' }),
+      }),
+    );
+    expect(token.status).toBe(200);
+    const result = await token.json();
+    expect(result).toMatchObject({
+      supported: true,
+      transport: 'gateway',
+      modelId: REALTIME_MODEL_ID,
+      token: 'vcst_synthetic_short_lived',
+    });
+    expect(calls[1]?.body.model).toBe(REALTIME_MODEL_ID);
+    expect(result.url).toContain(encodeURIComponent(REALTIME_MODEL_ID));
+    expect(JSON.stringify(result)).not.toContain('vck_synthetic_host');
   });
 
   it('refreshVercelOAuthToken supports Vercel Connect refresh via connect.vercel.com when VERCEL_CONNECT_VERCEL_UID is set', async () => {
