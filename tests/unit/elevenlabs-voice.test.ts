@@ -57,7 +57,7 @@ describe('Direct ElevenLabs voice billing', () => {
   });
   it('pays ElevenLabs directly for synthesis, signed session and transcription', async () => {
     const calls: string[] = [];
-    globalThis.fetch = (async (input, init) => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(
         typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
       );
