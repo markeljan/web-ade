@@ -90,7 +90,7 @@ export interface ComposerProps {
   onRemoveQueuedPrompt?: (id: string) => void;
   onMoveQueuedPromptUp?: (id: string) => void;
   onClearQueuedPrompts?: () => void;
-  providerOverrideHeader?: string;
+  elevenLabsApiKey?: string;
   placeholder?: string;
   className?: string;
 }
@@ -197,7 +197,7 @@ export function Composer({
   onRemoveQueuedPrompt,
   onMoveQueuedPromptUp,
   onClearQueuedPrompts,
-  providerOverrideHeader,
+  elevenLabsApiKey,
   placeholder = 'Ask anything, build an app, run shell commands, or type / for actions and @ for files…',
   className,
 }: ComposerProps) {
@@ -391,13 +391,9 @@ export function Composer({
           try {
             const form = new FormData();
             form.append('audio', blob, 'dictation.webm');
-            const headers: HeadersInit = {};
-            if (providerOverrideHeader) {
-              headers['x-ade-provider-override'] = providerOverrideHeader;
-            }
+            if (elevenLabsApiKey) form.append('elevenLabsApiKey', elevenLabsApiKey);
             const res = await fetch('/api/voice/transcribe', {
               method: 'POST',
-              headers,
               body: form,
             });
             if (!res.ok) {
@@ -436,7 +432,7 @@ export function Composer({
     if (!startWebSpeechDictation()) {
       toast.error('Microphone access or Speech Recognition is unavailable.');
     }
-  }, [recording, onChange, providerOverrideHeader, startWebSpeechDictation]);
+  }, [recording, onChange, elevenLabsApiKey, startWebSpeechDictation]);
 
   const handleSubmit = useCallback(() => {
     const trimmed = value.trim();

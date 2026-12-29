@@ -52,6 +52,8 @@ export interface ClientProviderSettings {
   customApiKey: string;
   customModel: string;
   byokApiKey: string;
+  elevenLabsApiKey: string;
+  elevenLabsAgentId: string;
   githubToken: string;
 }
 
@@ -61,6 +63,8 @@ export const EMPTY_PROVIDER_SETTINGS: ClientProviderSettings = {
   customApiKey: '',
   customModel: '',
   byokApiKey: '',
+  elevenLabsApiKey: '',
+  elevenLabsAgentId: '',
   githubToken: '',
 };
 
@@ -154,6 +158,8 @@ export function SettingsDialog({
       customApiKey: raw.customApiKey.trim(),
       customModel: raw.customModel.trim(),
       byokApiKey,
+      elevenLabsApiKey: raw.elevenLabsApiKey.trim(),
+      elevenLabsAgentId: raw.elevenLabsAgentId.trim(),
       githubToken: raw.githubToken.trim(),
     };
   };
@@ -471,6 +477,49 @@ export function SettingsDialog({
                     {showByokKey ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
                   </button>
                 </div>
+              </div>
+
+              {/* Direct voice credentials are separate from text-model billing. */}
+              <div className="space-y-3 rounded-[var(--radius-container)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <h4 className="text-xs font-semibold text-[var(--fg-primary)]">
+                  ElevenLabs · Direct Voice BYOK
+                </h4>
+                <p className="text-[11px] text-[var(--fg-muted)]">
+                  Read-aloud, dictation, and live voice use your ElevenLabs credits directly. No AI
+                  Gateway requests. Your key stays in this tab's session storage, and only goes to
+                  the application's voice routes. Create a private conversational agent for live
+                  voice.
+                </p>
+                <label htmlFor="ade-elevenlabs-key" className="text-xs">
+                  ElevenLabs API key
+                </label>
+                <Input
+                  id="ade-elevenlabs-key"
+                  type="password"
+                  autoComplete="off"
+                  value={draft.elevenLabsApiKey}
+                  onChange={(e) => setDraft((d) => ({ ...d, elevenLabsApiKey: e.target.value }))}
+                  placeholder="xi-api-key"
+                  className="font-mono text-xs"
+                />
+                <label htmlFor="ade-elevenlabs-agent" className="text-xs">
+                  Private ElevenLabs agent ID (live voice)
+                </label>
+                <Input
+                  id="ade-elevenlabs-agent"
+                  value={draft.elevenLabsAgentId}
+                  onChange={(e) => setDraft((d) => ({ ...d, elevenLabsAgentId: e.target.value }))}
+                  placeholder="agent_…"
+                  className="font-mono text-xs"
+                />
+                <a
+                  href="https://elevenlabs.io/app/settings/api-keys"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs underline"
+                >
+                  Manage ElevenLabs API keys
+                </a>
               </div>
 
               {/* Tier 2b: Sign in with Vercel */}

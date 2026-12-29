@@ -28,7 +28,6 @@ import {
   DEFAULT_SPONSORED_MODEL_ID,
   isSponsoredModelId,
   MODEL_CATALOG,
-  REALTIME_MODEL_ID,
   resolveSponsoredModelId,
 } from '@/lib/ai/models';
 import type { ProviderDiagnostics } from '@/lib/ai/provider';
@@ -88,11 +87,11 @@ function readStoredProviderSettings(): ClientProviderSettings {
   if (typeof window === 'undefined') return EMPTY_PROVIDER_SETTINGS;
   try {
     const raw = window.localStorage.getItem(PROVIDER_SETTINGS_STORAGE_KEY);
-    if (!raw) return EMPTY_PROVIDER_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<ClientProviderSettings>;
+    const parsed = raw ? (JSON.parse(raw) as Partial<ClientProviderSettings>) : {};
     return {
       ...EMPTY_PROVIDER_SETTINGS,
       ...parsed,
+      elevenLabsApiKey: window.sessionStorage.getItem('web-ade:elevenlabs-key') ?? '',
     };
   } catch {
     return EMPTY_PROVIDER_SETTINGS;
@@ -350,7 +349,9 @@ export function AdeShell({
   const handleSaveProviderSettings = useCallback((next: ClientProviderSettings) => {
     setProviderSettings(next);
     try {
-      window.localStorage.setItem(PROVIDER_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+      const { elevenLabsApiKey, ...persisted } = next;
+      window.sessionStorage.setItem('web-ade:elevenlabs-key', elevenLabsApiKey);
+      window.localStorage.setItem(PROVIDER_SETTINGS_STORAGE_KEY, JSON.stringify(persisted));
     } catch {
       // Ignore storage quota errors
     }
@@ -1131,7 +1132,6 @@ export function AdeShell({
         open={voiceModalOpen}
         onClose={() => setVoiceModalOpen(false)}
         onSendTranscript={dispatchPromptToChat}
-        modelId={REALTIME_MODEL_ID}
         providerSettings={providerSettings}
       />
     </div>

@@ -27,7 +27,6 @@ import {
   ProviderNotConfiguredError,
   resolveFastLanguageModel,
   resolveLanguageModel,
-  resolveRealtimeTokenConfig,
   type UserVercelAuth,
 } from '@/lib/ai/provider';
 
@@ -551,25 +550,6 @@ describe('5-tier provider & billing waterfall', () => {
     await expect(resolveLanguageModel()).rejects.toBeInstanceOf(ProviderNotConfiguredError);
     const diagnostics = await getProviderDiagnostics();
     expect(diagnostics.activeBillingSource).toBe('unconfigured');
-  });
-
-  it('resolveRealtimeTokenConfig coerces non-realtime chat models to valid Gateway/OpenAI realtime models', async () => {
-    process.env.AI_GATEWAY_API_KEY = 'vck_realtime_gateway';
-    const gwRealtime = await resolveRealtimeTokenConfig({
-      modelId: 'anthropic/claude-sonnet-5.5',
-    });
-    expect(gwRealtime.supported).toBe(true);
-    expect(gwRealtime.transport).toBe('gateway');
-    expect(gwRealtime.modelId).toBe('openai/gpt-realtime-2');
-
-    delete process.env.AI_GATEWAY_API_KEY;
-    process.env.OPENAI_API_KEY = 'sk-realtime-openai';
-    const openaiRealtime = await resolveRealtimeTokenConfig({
-      modelId: 'openai/gpt-6.2-sol',
-    });
-    expect(openaiRealtime.supported).toBe(true);
-    expect(openaiRealtime.transport).toBe('openai');
-    expect(openaiRealtime.modelId).toBe('gpt-realtime');
   });
 
   it('refreshVercelOAuthToken supports Vercel Connect refresh via connect.vercel.com when VERCEL_CONNECT_VERCEL_UID is set', async () => {

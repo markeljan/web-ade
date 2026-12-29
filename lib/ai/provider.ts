@@ -3,7 +3,7 @@ import { createOpenAI, type OpenAIProvider } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { metric } from '@vercel/functions';
 import { getVercelOidcToken } from '@vercel/functions/oidc';
-import type { ImageModel, LanguageModel, SpeechModel, TranscriptionModel } from 'ai';
+import type { ImageModel, LanguageModel } from 'ai';
 import {
   checkVercelGatewayCredits,
   type RefreshedVercelOAuthToken,
@@ -22,12 +22,8 @@ import {
   resolveAllowedProviderModelId,
   resolveSponsoredModelId,
   SPONSORED_MODEL_IDS,
-  STT_MODEL_ID,
   stripProviderPrefix,
-  TTS_MODEL_ID,
-  toGatewayRealtimeModelId,
   toOpenAIDirectModelId,
-  toOpenAIDirectRealtimeModelId,
 } from '@/lib/ai/models';
 import type { BillingSource, BillingSourceInfo, ProviderOverrideConfig } from '@/lib/types';
 
@@ -95,40 +91,6 @@ export type ResolvedImageGenerator =
       billingInfo: BillingSourceInfo;
       fallbackReason?: string;
     };
-
-export interface ResolvedTranscriptionModel {
-  model: TranscriptionModel;
-  modelId: string;
-  billingSource: BillingSource;
-  billingInfo: BillingSourceInfo;
-  fallbackReason?: string;
-}
-
-export interface ResolvedSpeechModel {
-  model: SpeechModel;
-  modelId: string;
-  billingSource: BillingSource;
-  billingInfo: BillingSourceInfo;
-  fallbackReason?: string;
-}
-
-export interface ResolvedRealtimeTokenResult {
-  token: string;
-  url: string;
-  expiresAt?: number;
-}
-
-export interface ResolvedRealtimeTokenConfig {
-  supported: boolean;
-  transport: 'gateway' | 'openai' | 'unsupported';
-  modelId: string;
-  billingSource: BillingSource;
-  billingInfo: BillingSourceInfo;
-  fallbackReason?: string;
-  reason?: string;
-  /** Server-only helper that mints an ephemeral client secret without leaking credentials. */
-  mintToken?: (options?: { expiresAfterSeconds?: number }) => Promise<ResolvedRealtimeTokenResult>;
-}
 
 export interface ResolvedFxCredentials {
   mode: 'gateway' | 'openai' | 'custom';
@@ -954,223 +916,6 @@ export async function resolveImageGenerator(
     billingSource: backend.billingSource,
     billingInfo: backend.billingInfo,
     fallbackReason: backend.fallbackReason,
-  };
-}
-
-/**
- * Resolve a server-side speech-to-text `TranscriptionModel` for AI SDK 7 `transcribe()`.
- * Falls through custom OpenAI-compatible endpoints to Tier 2b/3/4/5 when available.
- */
-export async function resolveTranscriptionModel(
-  opts: ResolveProviderOptions = {},
-): Promise<ResolvedTranscriptionModel> {
-  const requested = trimNonEmpty(opts.modelId);
-  let backend: InternalResolvedBackend;
-
-  try {
-    backend = await resolveBackend({
-      ...opts,
-      modelId: requested ?? STT_MODEL_ID,
-      allowCustom: false,
-    });
-  } catch (error) {
-    if (error instanceof ProviderNotConfiguredError) {
-      const parsed = parseOverride(opts.override);
-      const env = readEnvCredentials();
-      if (parsed.customBaseUrl || env.customBaseUrl) {
-        throw new ProviderCapabilityError(
-          'custom-endpoint',
-          'Custom OpenAI-compatible endpoints do not support server-side transcription; use browser Web Speech API fallback.',
-        );
-      }
-    }
-    throw error;
-  }
-
-  emitProviderMetric(backend.billingSource);
-
-  if (backend.kind === 'openai') {
-    const directSttId =
-      requested && isOpenAIModelId(requested) ? stripProviderPrefix(requested) : 'whisper-1';
-    return {
-      model: backend.provider.transcription(directSttId),
-      modelId: directSttId,
-      billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
-      fallbackReason: backend.fallbackReason,
-    };
-  }
-
-  if (backend.kind === 'gateway') {
-    const sttId = requested ?? STT_MODEL_ID;
-    return {
-      model: backend.provider.transcriptionModel(sttId),
-      modelId: sttId,
-      billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
-      fallbackReason: backend.fallbackReason,
-    };
-  }
-
-  throw new ProviderCapabilityError(
-    backend.billingSource,
-    'Active provider does not support server-side audio transcription.',
-  );
-}
-
-/**
- * Resolve a server-side text-to-speech `SpeechModel` for AI SDK 7 `generateSpeech()`.
- * Falls through custom OpenAI-compatible endpoints to Tier 2b/3/4/5 when available.
- */
-export async function resolveSpeechModel(
-  opts: ResolveProviderOptions = {},
-): Promise<ResolvedSpeechModel> {
-  const requested = trimNonEmpty(opts.modelId);
-  let backend: InternalResolvedBackend;
-
-  try {
-    backend = await resolveBackend({
-      ...opts,
-      modelId: requested ?? TTS_MODEL_ID,
-      allowCustom: false,
-    });
-  } catch (error) {
-    if (error instanceof ProviderNotConfiguredError) {
-      const parsed = parseOverride(opts.override);
-      const env = readEnvCredentials();
-      if (parsed.customBaseUrl || env.customBaseUrl) {
-        throw new ProviderCapabilityError(
-          'custom-endpoint',
-          'Custom OpenAI-compatible endpoints do not support server-side speech synthesis; use browser speechSynthesis fallback.',
-        );
-      }
-    }
-    throw error;
-  }
-
-  emitProviderMetric(backend.billingSource);
-
-  if (backend.kind === 'openai') {
-    const directTtsId =
-      requested && isOpenAIModelId(requested) ? stripProviderPrefix(requested) : 'tts-1';
-    return {
-      model: backend.provider.speech(directTtsId),
-      modelId: directTtsId,
-      billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
-      fallbackReason: backend.fallbackReason,
-    };
-  }
-
-  if (backend.kind === 'gateway') {
-    const ttsId = requested ?? TTS_MODEL_ID;
-    return {
-      model: backend.provider.speechModel(ttsId),
-      modelId: ttsId,
-      billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
-      fallbackReason: backend.fallbackReason,
-    };
-  }
-
-  throw new ProviderCapabilityError(
-    backend.billingSource,
-    'Active provider does not support server-side speech synthesis.',
-  );
-}
-
-/**
- * Resolve server-side Realtime Voice token minting config for `/api/realtime/token`.
- * Never exposes raw API keys or OAuth tokens — callers invoke `mintToken()` on the server
- * to obtain a short-lived ephemeral client secret (`token` + `url` + `expiresAt`).
- */
-export async function resolveRealtimeTokenConfig(
-  opts: ResolveProviderOptions = {},
-): Promise<ResolvedRealtimeTokenConfig> {
-  const gatewayRealtimeModelId = toGatewayRealtimeModelId(opts.modelId);
-
-  let backend: InternalResolvedBackend;
-  try {
-    backend = await resolveBackend({
-      ...opts,
-      modelId: gatewayRealtimeModelId,
-      allowCustom: false,
-    });
-  } catch (error) {
-    const parsed = parseOverride(opts.override);
-    const env = readEnvCredentials();
-    const isCustomOnly = Boolean(parsed.customBaseUrl || env.customBaseUrl);
-    const billingSource: BillingSource = isCustomOnly ? 'custom-endpoint' : 'unconfigured';
-
-    return {
-      supported: false,
-      transport: 'unsupported',
-      modelId: gatewayRealtimeModelId,
-      billingSource,
-      billingInfo: getBillingSourceInfo(billingSource),
-      reason: isCustomOnly
-        ? 'Realtime WebSocket voice is unavailable on custom OpenAI-compatible endpoints. Using browser Web Speech fallback.'
-        : error instanceof Error
-          ? error.message
-          : 'No Realtime-capable provider configured.',
-    };
-  }
-
-  emitProviderMetric(backend.billingSource);
-
-  if (backend.kind === 'gateway') {
-    return {
-      supported: true,
-      transport: 'gateway',
-      modelId: gatewayRealtimeModelId,
-      billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
-      fallbackReason: backend.fallbackReason,
-      mintToken: async (tokenOpts) => {
-        const result = await backend.provider.experimental_realtime.getToken({
-          model: gatewayRealtimeModelId,
-          expiresAfterSeconds: tokenOpts?.expiresAfterSeconds,
-        });
-        return {
-          token: result.token,
-          url: result.url,
-          expiresAt: result.expiresAt,
-        };
-      },
-    };
-  }
-
-  if (backend.kind === 'openai') {
-    const directRealtimeId = toOpenAIDirectRealtimeModelId(opts.modelId);
-
-    return {
-      supported: true,
-      transport: 'openai',
-      modelId: directRealtimeId,
-      billingSource: backend.billingSource,
-      billingInfo: backend.billingInfo,
-      fallbackReason: backend.fallbackReason,
-      mintToken: async (tokenOpts) => {
-        const result = await backend.provider.experimental_realtime.getToken({
-          model: directRealtimeId,
-          expiresAfterSeconds: tokenOpts?.expiresAfterSeconds,
-        });
-        return {
-          token: result.token,
-          url: result.url,
-          expiresAt: result.expiresAt,
-        };
-      },
-    };
-  }
-
-  return {
-    supported: false,
-    transport: 'unsupported',
-    modelId: gatewayRealtimeModelId,
-    billingSource: backend.billingSource,
-    billingInfo: backend.billingInfo,
-    reason: 'Realtime voice requires Vercel AI Gateway or OpenAI credentials.',
   };
 }
 

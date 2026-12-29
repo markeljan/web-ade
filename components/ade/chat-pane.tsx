@@ -844,11 +844,10 @@ export function ChatPane({
     setSpeakingId(msg.id);
 
     try {
-      const override = buildProviderOverridePayload(providerSettings);
       const res = await fetch('/api/voice/speak', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, providerOverride: override }),
+        body: JSON.stringify({ text, elevenLabsApiKey: providerSettings.elevenLabsApiKey }),
       });
       if (res.ok && res.headers.get('content-type')?.includes('audio')) {
         const blob = await res.blob();
@@ -999,11 +998,6 @@ export function ChatPane({
     void rewindServerHistory(anchorMsg?.id, false);
     toast.success('Rewound conversation to checkpoint');
   };
-
-  const providerOverrideHeader = useMemo(() => {
-    const override = buildProviderOverridePayload(providerSettings);
-    return override ? JSON.stringify(override) : undefined;
-  }, [providerSettings]);
 
   return (
     <div className="relative flex h-full min-h-0 min-w-0 flex-col bg-[var(--bg-canvas)]">
@@ -1668,7 +1662,7 @@ export function ChatPane({
           })
         }
         onClearQueuedPrompts={() => setQueuedPrompts([])}
-        providerOverrideHeader={providerOverrideHeader}
+        elevenLabsApiKey={providerSettings.elevenLabsApiKey}
       />
     </div>
   );

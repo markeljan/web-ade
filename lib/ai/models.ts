@@ -14,22 +14,6 @@ const SPONSORED_MODEL_SET = new Set<string>(SPONSORED_MODEL_IDS);
 
 export const IMAGE_GATEWAY_MODEL_ID = 'openai/gpt-image-2';
 export const IMAGE_OPENAI_MODEL_ID = 'openai/gpt-image-2';
-export const STT_MODEL_ID = 'openai/gpt-transcribe';
-export const TTS_MODEL_ID = 'openai/tts-1';
-export const REALTIME_MODEL_ID = 'openai/gpt-realtime-2';
-export const REALTIME_OPENAI_DIRECT_MODEL_ID = 'gpt-realtime';
-
-export const GATEWAY_REALTIME_MODEL_IDS = [
-  'openai/gpt-realtime-2',
-  'openai/gpt-realtime-2.1',
-  'openai/gpt-realtime-1.5',
-  'openai/gpt-realtime-mini',
-  'openai/gpt-live-1',
-  'openai/gpt-live-1.1',
-] as const;
-
-const GATEWAY_REALTIME_MODEL_SET = new Set<string>(GATEWAY_REALTIME_MODEL_IDS);
-
 export const MODEL_CATALOG: readonly ModelDefinition[] = [
   // OpenAI
   {
@@ -319,31 +303,6 @@ export function toOpenAIDirectModelId(modelId?: string | null): string {
   }
 
   return stripProviderPrefix(DEFAULT_OPENAI_MODEL_ID);
-}
-
-/**
- * Coerce any requested model ID to a verified OpenAI Realtime model ID on Vercel AI Gateway.
- */
-export function toGatewayRealtimeModelId(modelId?: string | null): string {
-  const trimmed = modelId?.trim();
-  if (!trimmed) {
-    return REALTIME_MODEL_ID;
-  }
-  if (GATEWAY_REALTIME_MODEL_SET.has(trimmed)) {
-    return trimmed;
-  }
-  return REALTIME_MODEL_ID;
-}
-
-/**
- * Coerce any requested model ID to a verified direct OpenAI Realtime model ID (`gpt-realtime`).
- */
-export function toOpenAIDirectRealtimeModelId(modelId?: string | null): string {
-  const trimmed = modelId?.trim();
-  if (trimmed === REALTIME_OPENAI_DIRECT_MODEL_ID || trimmed === 'openai/gpt-realtime') {
-    return REALTIME_OPENAI_DIRECT_MODEL_ID;
-  }
-  return REALTIME_OPENAI_DIRECT_MODEL_ID;
 }
 
 /** Group curated catalog entries by provider family (Anthropic & OpenAI) for model picker UIs. */
